@@ -1,0 +1,90 @@
+export const RISKS = ["low", "medium", "high"] as const;
+export type Risk = (typeof RISKS)[number];
+
+export interface TaskContract {
+  id: string;
+  title: string;
+  objective: string;
+  depends_on: string[];
+  write_scope: string[];
+  read_scope: string[];
+  acceptance_criteria: string[];
+  validation_commands: string[];
+  preferred_harness: string;
+  required_skills: string[];
+  risk: Risk;
+}
+
+const STRING_FIELDS = ["id", "title", "objective", "preferred_harness"] as const;
+const ARRAY_FIELDS = [
+  "depends_on",
+  "write_scope",
+  "read_scope",
+  "acceptance_criteria",
+  "validation_commands",
+  "required_skills",
+] as const;
+
+/** Returns a reason if the glob is unsafe, else null. `requireLiteralRoot` demands a literal first path segment. */
+export function unsafeGlobReason(glob: string, requireLiteralRoot = false): string | null {
+  const g = glob.trim();
+  if (g === "") return "empty glob";
+  if (g.startsWith("/") || g.startsWith("~") || /^[A-Za-z]:[\\/]/.test(g)) return "absolute path";
+  if (g.includes("\\")) return "backslash in glob";
+  if (g.split("/").includes("..")) return "'..' traversal";
+  const norm = g.replace(/^(\.\/)+/, "");
+  if (norm === "" || norm === "." || /^(\*+\/)*\*+\/?$/.test(norm)) return "matches whole repo";
+  const segs = norm.split("/");
+  if (segs.some((s) => s.includes("**") && s !== "**")) return "'**' must be a whole path segment";
+  if (requireLiteralRoot && /[*?[]/.test(segs[0]!)) return "first path segment must be literal (no * ? [)";
+  return null;
+}
+
+/** Pure validation of a set of contracts. Returns a list of error messages (empty = valid). */
+export function validate(input: unknown): string[] {
+  const errors: string[] = [];
+  const list = Array.isArray(input) ? input : [input];
+  const seen = new Set<string>();
+  list.forEach((raw, i) => {
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      errors.push(`[${i}]: contract must be an object`);
+      return;
+    }
+    const c = raw as Record<string, unknown>;
+    const label = typeof c.id === "string" && c.id ? c.id : `[${i}]`;
+    const err = (m: string) => errors.push(`${label}: ${m}`);
+    for (const f of STRING_FIELDS) {
+      if (typeof c[f] !== "string" || (c[f] as string).trim() === "") err(`missing or empty field '${f}'`);
+    }
+    for (const f of ARRAY_FIELDS) {
+      const v = c[f];
+      if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) err(`field '${f}' must be an array of strings`);
+    }
+    if (typeof c.id === "string" && c.id) {
+      if (seen.has(c.id)) err("duplicate id");
+      seen.add(c.id);
+    }
+    if (!RISKS.includes(c.risk as Risk)) err(`unknown risk '${String(c.risk)}'`);
+    if (Array.isArray(c.write_scope)) {
+      if (c.write_scope.length === 0) err("write_scope must not be empty");
+      for (const g of c.write_scope) {
+        if (typeof g === "string") {
+          const r = unsafeGlobReason(g, true);
+          if (r) err(`unsafe write_scope glob '${g}': ${r}`);
+        }
+      }
+    }
+    if (Array.isArray(c.read_scope)) {
+      for (const g of c.read_scope) {
+        if (typeof g === "string") {
+          const r = unsafeGlobReason(g);
+          if (r && r !== "matches whole repo") err(`unsafe read_scope glob '${g}': ${r}`);
+        }
+      }
+    }
+    if (Array.isArray(c.depends_on) && typeof c.id === "string" && c.depends_on.includes(c.id)) {
+      err("task depends on itself");
+    }
+  });
+  return errors;
+}

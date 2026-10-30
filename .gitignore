@@ -1,0 +1,12 @@
+node_modules/
+dist/
+# plugin runtime state (normally lives in HERDR_PLUGIN_STATE_DIR)
+state/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.stampede-state/
+*.db
+*.db-wal
+*.db-shm
+.env
