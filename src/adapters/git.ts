@@ -50,7 +50,15 @@ export interface ScopeResult {
 export interface CommitCheck {
   ok: boolean;
   /** Present when !ok. */
-  reason?: "invalid-sha" | "not-found" | "not-on-branch" | "branch-not-found" | "invalid-base" | "base-not-found" | "not-new-since-base";
+  reason?:
+    | "invalid-sha"
+    | "not-found"
+    | "not-on-branch"
+    | "branch-not-found"
+    | "invalid-base"
+    | "base-not-found"
+    | "not-new-since-base"
+    | "not-descendant-of-base";
   /** Full resolved SHA when the commit exists. */
   sha?: string;
 }
@@ -220,6 +228,8 @@ export function createGitAdapter(run: GitRunner = defaultGitRunner()): GitAdapte
         const r = await git(wt, ["merge-base", "--is-ancestor", full, baseSha]);
         if (r.code === 0) return { ok: false, reason: "not-new-since-base", sha: full };
         if (r.code !== 1) return { ok: false, reason: "base-not-found", sha: full };
+        const desc = await git(wt, ["merge-base", "--is-ancestor", baseSha, full]);
+        if (desc.code !== 0) return { ok: false, reason: "not-descendant-of-base", sha: full };
       }
       return { ok: true, sha: full };
     },

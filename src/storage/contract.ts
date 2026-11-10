@@ -16,6 +16,7 @@ export interface TaskContract {
 }
 
 const STRING_FIELDS = ["id", "title", "objective", "preferred_harness"] as const;
+export const TASK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
 const ARRAY_FIELDS = [
   "depends_on",
   "write_scope",
@@ -61,6 +62,9 @@ export function validate(input: unknown): string[] {
       if (!Array.isArray(v) || v.some((x) => typeof x !== "string")) err(`field '${f}' must be an array of strings`);
     }
     if (typeof c.id === "string" && c.id) {
+      if (!TASK_ID_RE.test(c.id) || c.id.includes("..")) {
+        err(`invalid id '${c.id}' (must match ${TASK_ID_RE} without '..')`);
+      }
       if (seen.has(c.id)) err("duplicate id");
       seen.add(c.id);
     }

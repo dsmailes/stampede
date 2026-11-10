@@ -10,11 +10,17 @@ const SHA = "a".repeat(40);
 
 function fakes(over: { herdr?: Record<string, unknown>; git?: Record<string, unknown> } = {}) {
   const calls: string[] = [];
+  const createArgs: Record<string, unknown>[] = [];
   const herdr = {
     integrationStatus: async () => "codex: outdated (v8 < v10) (/x)\n",
-    createWorktree: async () => { calls.push("create"); return { workspaceId: "wX", rootPaneId: "wX:p1", path: "/wt", branch: "b", raw: {} }; },
+    createWorktree: async (o: Record<string, unknown>) => {
+      calls.push("create");
+      createArgs.push(o);
+      return { workspaceId: "wX", rootPaneId: "wX:p1", path: "/wt", branch: "b", raw: {} };
+    },
     removeWorktree: async () => { calls.push("remove"); },
     startAgent: async (o: { name: string }) => ({ status: "started", name: o.name, attempts: [o.name], trustAccepted: true, raw: {} }),
+    getAgent: async (name: string) => ({ name, status: "idle", raw: {} }),
     prompt: async () => { calls.push("prompt"); return { status: "done", interactiveReady: true, name: "n", raw: {} }; },
     readAgent: async () => "all done",
     ...over.herdr,
@@ -28,7 +34,7 @@ function fakes(over: { herdr?: Record<string, unknown>; git?: Record<string, unk
     verifyCommit: async () => { calls.push("verify"); return { ok: true, sha: SHA }; },
     ...over.git,
   } as unknown as GitAdapter;
-  return { herdr, git, calls };
+  return { herdr, git, calls, createArgs };
 }
 
 function setup(over?: Parameters<typeof fakes>[0]) {
@@ -142,4 +148,91 @@ test("store: attachWorktree requires lease", () => {
   const store = new Store(":memory:");
   planTask(store, { request: "x", writeScope: ["src/**"], id: "z" }, "codex");
   assert.throws(() => store.attachWorktree("z", { worktreePath: "/p", branch: "b", workspaceId: "w" }), /not leased/);
+});
+
+test("trust accepted, then status blocked => not_ready, no prompt sent", async () => {
+  const { HerdrAdapter } = await import("./adapters/herdr.js");
+  let reads = 0;
+  const herdrCalls: string[][] = [];
+  const realHerdr = new HerdrAdapter(async (argv) => {
+    herdrCalls.push(argv);
+    if (argv[0] === "worktree" && argv[1] === "create") {
+      return { code: 0, stdout: JSON.stringify({ result: { workspace: { workspace_id: "wX" }, root_pane: { pane_id: "wX:p1" }, worktree: { path: "/wt", branch: "stampede/t1" } } }), stderr: "" };
+    }
+    if (argv[0] === "agent" && argv[1] === "start") {
+      return { code: 1, stdout: JSON.stringify({ error: { code: "agent_not_ready", message: "not ready" } }), stderr: "" };
+    }
+    if (argv[0] === "agent" && argv[1] === "read") {
+      const txt = reads++ === 0
+        ? "Quick safety check: trust this folder?\n\n ❯ 1. No, exit\n   2. Yes, I trust this folder\n"
+        : "Enable .mcp.json servers?\n ❯ 1. Yes\n   2. No\n";
+      return { code: 0, stdout: txt, stderr: "" };
+    }
+    if (argv[0] === "agent" && argv[1] === "get") {
+      return { code: 0, stdout: JSON.stringify({ result: { agent_status: "blocked" } }), stderr: "" };
+    }
+    return { code: 0, stdout: "{}", stderr: "" };
+  });
+  const { store, git } = setup();
+  const r = await runTask({ store, herdr: realHerdr, git }, "t1", { ...opts, autoApproveTrust: true });
+  assert.equal(r.status, "failed");
+  assert.match(r.reason!, /not_ready/);
+  assert.ok(!herdrCalls.some((c) => c[1] === "prompt"));
+
+  // Also if startAgent reported started, but getAgent before prompt shows non-idle (e.g. blocked), fail as needs_human without prompting
+  const s2 = setup({ herdr: { getAgent: async (name: string) => ({ name, status: "blocked", raw: {} }) } });
+  const r2 = await runTask({ store: s2.store, herdr: s2.herdr, git: s2.git }, "t1", opts);
+  assert.equal(r2.status, "needs_human");
+  assert.ok(!s2.calls.includes("prompt"));
+});
+
+test("run: claims lease BEFORE createWorktree and releases lease (leased->ready) if createWorktree fails", async () => {
+  const store = new Store(":memory:");
+  planTask(store, { request: "add a", writeScope: ["src/**"], id: "t1" }, "codex");
+  let stateDuringCreate: string | undefined;
+  const f = fakes({
+    herdr: {
+      createWorktree: async () => {
+        stateDuringCreate = store.getTask("t1")?.state;
+        throw new Error("boom");
+      },
+    },
+  });
+  await assert.rejects(runTask({ store, herdr: f.herdr, git: f.git }, "t1", opts), /boom/);
+  assert.equal(stateDuringCreate, "leased");
+  assert.equal(store.getTask("t1")!.state, "ready");
+  assert.equal(store.getTask("t1")!.lease_token, null);
+
+  // If lease is already claimed, createWorktree is never called
+  store.claimLease("t1", { workerId: "other", leaseToken: "tok" });
+  // Force state check or test claimLease race:
+  const storeRace = new Store(":memory:");
+  planTask(storeRace, { request: "add a", writeScope: ["src/**"], id: "t1" }, "codex");
+  const origClaim = storeRace.claimLease.bind(storeRace);
+  storeRace.claimLease = () => false;
+  const fRace = fakes();
+  await assert.rejects(runTask({ store: storeRace, herdr: fRace.herdr, git: fRace.git }, "t1", opts), /lost lease race/);
+  assert.ok(!fRace.calls.includes("create"));
+  void origClaim;
+});
+
+test("run: pins --base on createWorktree and rejects when source repo HEAD moved", async () => {
+  const { store, herdr, git, createArgs } = setup();
+  const r = await runTask({ store, herdr, git }, "t1", opts);
+  assert.equal(r.status, "verified");
+  assert.equal(createArgs[0]?.base, "b".repeat(40));
+
+  // If worker committed on the source repo (headSha(repo) changed), verification fails
+  let repoCalls = 0;
+  const s2 = setup({
+    git: {
+      headSha: async (wt: string) => {
+        if (wt === "/wt") return SHA;
+        return repoCalls++ === 0 ? "b".repeat(40) : "c".repeat(40);
+      },
+    },
+  });
+  const r2 = await runTask({ store: s2.store, herdr: s2.herdr, git: s2.git }, "t1", opts);
+  assert.equal(r2.status, "failed");
+  assert.match(r2.reason!, /source repo HEAD moved/);
 });

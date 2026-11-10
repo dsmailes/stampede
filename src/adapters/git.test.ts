@@ -120,6 +120,14 @@ test("changedPathsSince + verifyCommit base: new-since-base semantics", async ()
     assert.equal((await git.verifyCommit(dir, commit, "work", "nonexistent-ref")).reason, "base-not-found");
     // once base advances to include the commit, it is no longer new
     assert.equal((await git.verifyCommit(dir, commit, "work", commit)).reason, "not-new-since-base");
+
+    // commit on an orphan/divergent branch that does NOT descend from base is rejected
+    g(dir, "checkout", "-q", "--orphan", "rewound");
+    writeFileSync(join(dir, "src/a.ts"), "orphan\n");
+    g(dir, "add", "-A");
+    g(dir, "commit", "-q", "-m", "orphan");
+    const orphanSha = await git.headSha(dir);
+    assert.equal((await git.verifyCommit(dir, orphanSha, "rewound", base)).reason, "not-descendant-of-base");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

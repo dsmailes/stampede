@@ -31,6 +31,8 @@ test("createWorktree builds argv and parses JSON", async () => {
   assert.equal(w.rootPaneId, "wD:p1");
   assert.equal(w.path, "/h/.herdr/worktrees/r/x");
   assert.equal(w.branch, "stampede/a; rm -rf /");
+  await adapter.createWorktree({ repo: "/repo", branch: "stampede/t1", base: "abc1234", label: "t1" });
+  assert.deepEqual(calls[1], ["worktree", "create", "--cwd", "/repo", "--branch", "stampede/t1", "--base", "abc1234", "--label", "t1", "--no-focus"]);
 });
 
 test("createWorktree path falls back to root_pane.cwd only (not workspace.cwd)", async () => {
@@ -207,4 +209,27 @@ test("getAgent reads nested result.agent.agent_status (live shape) and legacy to
   const mk = (o: unknown) => new HerdrAdapter((async () => ok(o)) as Runner);
   assert.equal((await mk({ result: { agent: { agent_status: "idle" } } }).getAgent("a")).status, "idle");
   assert.equal((await mk({ result: { agent_status: "working" } }).getAgent("a")).status, "working");
+});
+
+test("startAgent: trust accepted, then status blocked => not_ready (or trust_required if dialog)", async () => {
+  let reads = 0;
+  const { calls, adapter } = mock((a) => {
+    if (a[1] === "start") return fail("agent_not_ready");
+    if (a[1] === "get") return ok({ result: { agent_status: "blocked" } });
+    if (a[1] === "read") return okText(reads++ === 0 ? CLAUDE_DEFAULT_NO : "Enable .mcp.json servers?\n❯ 1. Yes\n  2. No\n");
+    return ok({});
+  });
+  const r = await adapter.startAgent({ name: "w1", kind: "claude", paneId: "p", trustPolicy: () => "accept", pollAttempts: 3, pollDelayMs: 0 });
+  assert.equal(r.status, "not_ready");
+  assert.ok(!calls.some((c) => c[1] === "prompt"));
+
+  // And if the post-trust blocked screen is still a trust dialog => trust_required
+  const { adapter: a2 } = mock((a) => {
+    if (a[1] === "start") return fail("agent_not_ready");
+    if (a[1] === "get") return ok({ result: { agent_status: "blocked" } });
+    if (a[1] === "read") return okText(CODEX);
+    return ok({});
+  });
+  const r2 = await a2.startAgent({ name: "w1", kind: "codex", paneId: "p", trustPolicy: () => "accept", pollAttempts: 2, pollDelayMs: 0 });
+  assert.equal(r2.status, "trust_required");
 });

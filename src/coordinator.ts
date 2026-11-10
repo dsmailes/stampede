@@ -132,19 +132,25 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
   const suffix = randomUUID().slice(0, 6);
   const workerId = `st-${c.id}-${suffix}`.slice(0, 60);
 
-  const wt = await herdr.createWorktree({ repo: o.repo, branch, label: `${c.id}-${suffix}`.slice(0, 40), focus: false });
-  if (!wt.path) {
-    // Nothing done in it yet; safe to discard. Task stays 'ready'.
-    await herdr.removeWorktree(wt.workspaceId).catch(() => {});
-    throw new Error("herdr worktree create returned no path");
-  }
   const won = store.claimLease(taskId, {
-    workerId, leaseToken: randomUUID(), worktreePath: wt.path, branch,
+    workerId, leaseToken: randomUUID(), branch,
     leaseExpiresAt: Date.now() + (o.leaseMs ?? 3_600_000),
   });
   if (!won) {
-    await herdr.removeWorktree(wt.workspaceId).catch(() => {}); // fresh and untouched
     throw new Error(`lost lease race for '${taskId}'`);
+  }
+  let wt: Awaited<ReturnType<HerdrAdapter["createWorktree"]>>;
+  try {
+    wt = await herdr.createWorktree({ repo: o.repo, branch, base, label: `${c.id}-${suffix}`.slice(0, 40), focus: false });
+  } catch (e) {
+    store.updateState(taskId, "ready", `worktree create failed: ${(e as Error).message}`);
+    throw e;
+  }
+  if (!wt.path) {
+    // Nothing done in it yet; safe to discard. Release lease back to 'ready'.
+    await herdr.removeWorktree(wt.workspaceId).catch(() => {});
+    store.updateState(taskId, "ready", "herdr worktree create returned no path");
+    throw new Error("herdr worktree create returned no path");
   }
   store.attachWorktree(taskId, { worktreePath: wt.path, branch, workspaceId: wt.workspaceId });
   const where = { workspaceId: wt.workspaceId, worktreePath: wt.path, branch };
@@ -174,6 +180,16 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
     return fail(`agent did not start (${started.status})`, "failed", { attempts: started.attempts, screen });
   }
   store.updateState(taskId, "running", `agent=${started.name} trustAccepted=${started.trustAccepted} attempts=${started.attempts.join(",")}`);
+
+  let prePromptStatus: string | undefined;
+  try {
+    prePromptStatus = (await herdr.getAgent(started.name)).status;
+  } catch (e) {
+    return fail(`agent status check failed before prompt: ${(e as Error).message}`, "needs_human", { agent: started.name });
+  }
+  if (prePromptStatus !== "idle") {
+    return fail(`agent not idle before prompt (status '${prePromptStatus ?? "none"}')`, "needs_human", { agent: started.name, agent_status: prePromptStatus ?? null });
+  }
 
   let promptStatus: string | undefined;
   try {
@@ -205,6 +221,8 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
     return result({ status: "failed", reason, report, ...where });
   };
   try {
+    const repoHead = await git.headSha(o.repo);
+    if (repoHead !== base) return bad(`source repo HEAD moved from '${base}' to '${repoHead}'`);
     const sha = await git.headSha(wt.path);
     const cur = await git.currentBranch(wt.path);
     if (cur !== branch) return bad(`worktree on '${cur ?? "detached"}', expected '${branch}'`);

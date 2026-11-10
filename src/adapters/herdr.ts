@@ -47,6 +47,10 @@ export class HerdrError extends Error {
 export type AgentStatus = "idle" | "working" | "blocked" | "done" | "unknown";
 const STATUSES: readonly string[] = ["idle", "working", "blocked", "done", "unknown"];
 
+function isStartedStatus(s: AgentStatus | undefined): boolean {
+  return s === "idle" || s === "working" || s === "done";
+}
+
 export interface WorktreeInfo {
   workspaceId: string;
   rootPaneId: string;
@@ -242,8 +246,9 @@ export class HerdrAdapter {
     return r;
   }
 
-  async createWorktree(o: { repo: string; branch: string; label?: string; focus?: boolean }): Promise<WorktreeInfo> {
+  async createWorktree(o: { repo: string; branch: string; base?: string; label?: string; focus?: boolean }): Promise<WorktreeInfo> {
     const argv = ["worktree", "create", "--cwd", o.repo, "--branch", o.branch];
+    if (o.base) argv.push("--base", o.base);
     if (o.label) argv.push("--label", o.label);
     if (!o.focus) argv.push("--no-focus");
     return parseWorktreeCreate((await this.exec(argv)).stdout);
@@ -309,18 +314,22 @@ export class HerdrAdapter {
   }
 
   private async pollStatus(name: string, attempts: number, delayMs: number): Promise<AgentStatus | undefined> {
+    let last: AgentStatus | undefined;
     for (let i = 0; i < attempts; i++) {
       const s = await this.tryStatus(name);
-      if (s) return s;
+      if (s) {
+        if (isStartedStatus(s) || s === "blocked") return s;
+        last = s;
+      }
       if (i < attempts - 1 && delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
     }
-    return undefined;
+    return last;
   }
 
   /**
    * Start an agent, handling startup trust dialogs (via policy) and self-update exits
    * (relaunch under a FRESH name). Never blind-sends Enter. `started` does NOT imply task progress.
-   * Liveness is decided by getAgent (a status must exist), not by pane text alone.
+   * Liveness is decided by getAgent (must reach idle|working|done; blocked never counts as started).
    */
   async startAgent(o: StartAgentOptions): Promise<StartOutcome> {
     const policy = o.trustPolicy ?? requireApprovalPolicy;
@@ -346,8 +355,14 @@ export class HerdrAdapter {
       }
 
       if (!startErr) {
-        if (await this.pollStatus(name, polls, delay)) return { status: "started", name, attempts, trustAccepted, raw };
+        const st = await this.pollStatus(name, polls, delay);
+        if (isStartedStatus(st)) return { status: "started", name, attempts, trustAccepted, raw };
         const screen = await this.tryRead(name);
+        if (st === "blocked" || st === "unknown") {
+          const dialog = parseTrustDialog(screen);
+          if (dialog) return { status: "trust_required", name, attempts, dialog };
+          return { status: "not_ready", name, attempts, screen, error: `agent status '${st}' after start` };
+        }
         if (attempt < maxRestarts) continue;
         return { status: "exited", name, attempts, screen };
       }
@@ -367,13 +382,20 @@ export class HerdrAdapter {
 
       await this.sendKeys(name, dialog.acceptKeys);
       trustAccepted = true;
-      // Confirm the harness is alive (status exists); the name stays usable after agent_not_ready.
+      // Confirm the harness reached idle|working|done; blocked must never count as started.
       let after = "";
       let relaunch = false;
+      let lastStatus: AgentStatus | undefined;
       for (let i = 0; i < polls; i++) {
-        if (await this.tryStatus(name)) return { status: "started", name, attempts, trustAccepted, raw: undefined };
+        lastStatus = await this.tryStatus(name);
+        if (isStartedStatus(lastStatus)) return { status: "started", name, attempts, trustAccepted, raw: undefined };
         after = await this.tryRead(name);
         const again = parseTrustDialog(after);
+        if (lastStatus === "blocked") {
+          return again
+            ? { status: "trust_required", name, attempts, dialog: again }
+            : { status: "not_ready", name, attempts, screen: after, error: "agent blocked after trust acceptance" };
+        }
         // The accepted dialog may still be rendered for a moment; only a dialog persisting
         // through the final poll counts as "not resolved".
         if (again) {
@@ -384,7 +406,7 @@ export class HerdrAdapter {
         }
         if (i < polls - 1 && delay > 0) await new Promise((r) => setTimeout(r, delay));
       }
-      if (relaunch || (!after.trim() && attempt < maxRestarts)) {
+      if (!lastStatus && (relaunch || (!after.trim() && attempt < maxRestarts))) {
         if (attempt < maxRestarts) continue;
         return { status: "exited", name, attempts, screen: after };
       }

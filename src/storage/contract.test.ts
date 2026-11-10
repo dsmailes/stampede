@@ -48,3 +48,23 @@ test("rejects unknown risk and missing fields", () => {
 test("rejects self dependency", () => {
   assert.match(validate(good({ depends_on: ["t1"] })).join("\n"), /depends on itself/);
 });
+
+test("validates task id against ^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$ and rejects traversal/odd chars", () => {
+  for (const id of ["a", "task-001", "T_1.2-a", "A".repeat(40)]) {
+    assert.deepEqual(validate(good({ id })), [], `should accept id '${id}'`);
+  }
+  for (const id of [
+    "../x",
+    "a/b",
+    "a..b",
+    "-lead",
+    ".lead",
+    "_lead",
+    "has space",
+    "semi;colon",
+    "cmd$(x)",
+    "a".repeat(41),
+  ]) {
+    assert.match(validate(good({ id })).join("\n"), /invalid id/, `should reject id '${id}'`);
+  }
+});
