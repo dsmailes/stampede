@@ -4,7 +4,16 @@ import { dirname, join } from "node:path";
 import { validate, type TaskContract } from "./contract.js";
 
 export const TASK_STATES = [
-  "proposed", "ready", "leased", "running", "reported", "verified", "failed", "blocked", "cancelled",
+  "proposed",
+  "ready",
+  "leased",
+  "running",
+  "reported",
+  "verified",
+  "integrated",
+  "failed",
+  "blocked",
+  "cancelled",
 ] as const;
 export type TaskState = (typeof TASK_STATES)[number];
 
@@ -14,7 +23,8 @@ export const TRANSITIONS: Record<TaskState, readonly TaskState[]> = {
   leased: ["running", "ready", "failed", "cancelled"],
   running: ["reported", "failed", "cancelled"],
   reported: ["verified", "failed"],
-  verified: [],
+  verified: ["integrated", "blocked"],
+  integrated: [],
   failed: ["ready", "cancelled"],
   blocked: ["ready", "cancelled"],
   cancelled: [],
@@ -37,6 +47,8 @@ export interface TaskRecord {
   /** JSON-encoded structured completion report (untrusted worker text lives inside). */
   report: string | null;
   verified_commit: string | null;
+  integrated_commit?: string | null;
+  integration_branch?: string | null;
 }
 
 export interface TaskEvent {
@@ -48,7 +60,7 @@ export interface TaskEvent {
   detail: string | null;
 }
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export interface LeaseInfo {
   workerId: string;
@@ -59,9 +71,9 @@ export interface LeaseInfo {
 }
 
 /**
- * $HERDR_PLUGIN_STATE_DIR/state.db. A local ./.stampede-state fallback is allowed only
- * for dev/test (NODE_ENV=development|test) or explicit opt-in (STAMPEDE_ALLOW_LOCAL_STATE=1); otherwise throws.
- */
+  * $HERDR_PLUGIN_STATE_DIR/state.db. A local ./.stampede-state fallback is allowed only
+  * for dev/test (NODE_ENV=development|test) or explicit opt-in (STAMPEDE_ALLOW_LOCAL_STATE=1); otherwise throws.
+  */
 export function defaultDbPath(env: NodeJS.ProcessEnv = process.env): string {
   if (env.HERDR_PLUGIN_STATE_DIR) return join(env.HERDR_PLUGIN_STATE_DIR, "state.db");
   const dev = env.NODE_ENV === "development" || env.NODE_ENV === "test" || env.STAMPEDE_ALLOW_LOCAL_STATE === "1";
@@ -70,6 +82,8 @@ export function defaultDbPath(env: NodeJS.ProcessEnv = process.env): string {
   }
   return join(process.cwd(), ".stampede-state", "state.db");
 }
+
+const STATE_CHECK = `CHECK (state IN (${TASK_STATES.map((s) => `'${s}'`).join(",")}))`;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS tasks (
@@ -84,7 +98,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   preferred_harness TEXT NOT NULL,
   required_skills TEXT NOT NULL,
   risk TEXT NOT NULL,
-  state TEXT NOT NULL DEFAULT 'proposed' CHECK (state IN (${TASK_STATES.map((s) => `'${s}'`).join(",")})),
+  state TEXT NOT NULL DEFAULT 'proposed' ${STATE_CHECK},
   worker_id TEXT,
   worktree_path TEXT,
   branch TEXT,
@@ -93,7 +107,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   lease_expires_at INTEGER,
   workspace_id TEXT,
   report TEXT,
-  verified_commit TEXT
+  verified_commit TEXT,
+  integrated_commit TEXT,
+  integration_branch TEXT
 );
 CREATE TABLE IF NOT EXISTS task_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -106,7 +122,13 @@ CREATE TABLE IF NOT EXISTS task_events (
 CREATE INDEX IF NOT EXISTS task_events_task ON task_events (task_id, id);
 `;
 
-const ADDED_COLUMNS = ["workspace_id TEXT", "report TEXT", "verified_commit TEXT"];
+const ADDED_COLUMNS = [
+  "workspace_id TEXT",
+  "report TEXT",
+  "verified_commit TEXT",
+  "integrated_commit TEXT",
+  "integration_branch TEXT",
+];
 
 export class Store {
   private db: DatabaseSync;
@@ -120,7 +142,7 @@ export class Store {
     this.migrate();
   }
 
-  /** PRAGMA user_version based migration. v0 = pre-coordinator schema (lacks workspace/report/commit columns). */
+  /** PRAGMA user_version based migration. */
   private migrate(): void {
     const row = this.db.prepare("PRAGMA user_version").get() as { user_version: number };
     if (row.user_version >= SCHEMA_VERSION) return;
@@ -129,6 +151,55 @@ export class Store {
     );
     for (const col of ADDED_COLUMNS) {
       if (!have.has(col.split(" ")[0]!)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${col}`);
+    }
+    // If an older table definition lacks 'integrated' in its CHECK constraint, rebuild tasks preserving rows
+    const master = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'")
+      .get() as { sql?: string } | undefined;
+    if (master?.sql && !master.sql.includes("'integrated'")) {
+      this.db.exec(`
+        BEGIN IMMEDIATE;
+        CREATE TABLE tasks_v2 (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          objective TEXT NOT NULL,
+          depends_on TEXT NOT NULL,
+          write_scope TEXT NOT NULL,
+          read_scope TEXT NOT NULL,
+          acceptance_criteria TEXT NOT NULL,
+          validation_commands TEXT NOT NULL,
+          preferred_harness TEXT NOT NULL,
+          required_skills TEXT NOT NULL,
+          risk TEXT NOT NULL,
+          state TEXT NOT NULL DEFAULT 'proposed' ${STATE_CHECK},
+          worker_id TEXT,
+          worktree_path TEXT,
+          branch TEXT,
+          lease_token TEXT,
+          attempt INTEGER NOT NULL DEFAULT 0,
+          lease_expires_at INTEGER,
+          workspace_id TEXT,
+          report TEXT,
+          verified_commit TEXT,
+          integrated_commit TEXT,
+          integration_branch TEXT
+        );
+        INSERT INTO tasks_v2 (
+          id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
+          validation_commands,preferred_harness,required_skills,risk,state,
+          worker_id,worktree_path,branch,lease_token,attempt,lease_expires_at,
+          workspace_id,report,verified_commit,integrated_commit,integration_branch
+        )
+        SELECT
+          id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
+          validation_commands,preferred_harness,required_skills,risk,state,
+          worker_id,worktree_path,branch,lease_token,attempt,lease_expires_at,
+          workspace_id,report,verified_commit,integrated_commit,integration_branch
+        FROM tasks;
+        DROP TABLE tasks;
+        ALTER TABLE tasks_v2 RENAME TO tasks;
+        COMMIT;
+      `);
     }
     this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   }
@@ -166,6 +237,14 @@ export class Store {
       .prepare("UPDATE tasks SET verified_commit = ? WHERE id = ? AND state = 'reported'")
       .run(sha, id);
     if (Number(r.changes) !== 1) throw new Error(`cannot set verified commit: '${id}' is not reported`);
+  }
+
+  /** Store the integrated merge commit SHA and integration branch. Valid when state is 'verified'. */
+  setIntegratedCommit(id: string, sha: string, integrationBranch: string): void {
+    const r = this.db
+      .prepare("UPDATE tasks SET integrated_commit = ?, integration_branch = ? WHERE id = ? AND state = 'verified'")
+      .run(sha, integrationBranch, id);
+    if (Number(r.changes) !== 1) throw new Error(`cannot set integrated commit: '${id}' is not verified`);
   }
 
   close(): void {
@@ -243,7 +322,7 @@ export class Store {
 
 function toRecord(row: Record<string, unknown>): TaskRecord {
   const arr = (k: string) => JSON.parse(row[k] as string) as string[];
-  return {
+  const rec: TaskRecord = {
     contract: {
       id: row.id as string,
       title: row.title as string,
@@ -268,4 +347,11 @@ function toRecord(row: Record<string, unknown>): TaskRecord {
     report: (row.report as string | null) ?? null,
     verified_commit: (row.verified_commit as string | null) ?? null,
   };
+  if (row.integrated_commit !== undefined && row.integrated_commit !== null) {
+    rec.integrated_commit = row.integrated_commit as string;
+  }
+  if (row.integration_branch !== undefined && row.integration_branch !== null) {
+    rec.integration_branch = row.integration_branch as string;
+  }
+  return rec;
 }

@@ -11,9 +11,9 @@ import { HerdrAdapter } from "./adapters/herdr.js";
 import { createGitAdapter } from "./adapters/git.js";
 import { Store } from "./storage/store.js";
 import type { TaskContract } from "./storage/contract.js";
-import { planTask, planTasks, runTask, runTasks, statusView, formatStatus, type PlanInput } from "./coordinator.js";
+import { planTask, planTasks, runTask, runTasks, integrateTasks, statusView, formatStatus, type PlanInput } from "./coordinator.js";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 
 const BOOLEAN_FLAGS = new Set([
   "dry-run",
@@ -23,6 +23,7 @@ const BOOLEAN_FLAGS = new Set([
   "all",
   "stop-on-first-failure",
   "text",
+  "approve",
 ]);
 
 export function parseArgs(argv: string[]): { pos: string[]; opts: Record<string, string | true> } {
@@ -123,6 +124,30 @@ async function main(): Promise<number> {
         });
         log(res);
         return res.status === "verified" ? 0 : 1;
+      } finally {
+        store.close();
+      }
+    }
+    case "integrate": {
+      const store = new Store();
+      try {
+        const allowCmds = (str(opts["allow-cmd"]) ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+        const projectCmds = (str(opts["project-cmd"]) ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+        const res = await integrateTasks(store, {
+          repo,
+          integrationBranch: str(opts.branch),
+          baseline: str(opts.baseline),
+          taskIds: pos.length ? pos : undefined,
+          targetBranch: str(opts.target),
+          approvalPolicy: opts.approve === true ? "approved" : "require_approval",
+          stopOnFirstFailure,
+          validationPolicy: {
+            allowedCommands: allowCmds,
+            projectCommands: projectCmds,
+          },
+        });
+        log(res);
+        return res.status === "integrated" || res.status === "empty" ? 0 : 1;
       } finally {
         store.close();
       }

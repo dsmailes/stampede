@@ -138,13 +138,16 @@ export function topologicalOrder(contracts: readonly TaskContract[], existingIds
 }
 
 /**
- * Return dependency IDs of `contract` that have not yet reached state 'verified'.
+ * Return dependency IDs of `contract` that have not yet reached state 'verified' or 'integrated'.
  */
 export function unsatisfiedDeps(
   contract: Pick<TaskContract, "depends_on">,
   byId: ReadonlyMap<string, { state: TaskState }>,
 ): string[] {
-  return contract.depends_on.filter((depId) => byId.get(depId)?.state !== "verified");
+  return contract.depends_on.filter((depId) => {
+    const st = byId.get(depId)?.state;
+    return st !== "verified" && st !== "integrated";
+  });
 }
 
 /**

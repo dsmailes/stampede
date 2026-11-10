@@ -425,7 +425,9 @@ export async function runTasks(d: Deps, o: ConcurrentRunOptions): Promise<Concur
   return { status, results, blockedTaskIds };
 }
 
-export type DagTaskStatus = "ready" | "waiting" | "blocked" | "active" | "verified" | "failed" | "cancelled";
+export { integrateTasks, DEFAULT_INTEGRATION_BRANCH, type IntegrationOptions, type IntegrationRunResult } from "./integration.js";
+
+export type DagTaskStatus = "ready" | "waiting" | "blocked" | "active" | "verified" | "integrated" | "failed" | "cancelled";
 
 export interface StatusTaskEntry {
   id: string;
@@ -438,6 +440,8 @@ export interface StatusTaskEntry {
   worktree: string | null;
   workspace: string | null;
   commit: string | null;
+  integrated_commit: string | null;
+  integration_branch: string | null;
   attempt: number;
   depends_on: string[];
   blockers: string[];
@@ -447,6 +451,7 @@ export interface StatusView {
   tasks: StatusTaskEntry[];
   summary: {
     total: number;
+    integrated: number;
     verified: number;
     active: number;
     ready: number;
@@ -463,6 +468,7 @@ export interface StatusView {
 
 function computeDagStatus(r: TaskRecord, byId: ReadonlyMap<string, TaskRecord>): { dagStatus: DagTaskStatus; blockers: string[] } {
   const blockers = unsatisfiedDeps(r.contract, byId);
+  if (r.state === "integrated") return { dagStatus: "integrated", blockers };
   if (r.state === "verified") return { dagStatus: "verified", blockers };
   if (r.state === "failed") return { dagStatus: "failed", blockers };
   if (r.state === "cancelled") return { dagStatus: "cancelled", blockers };
@@ -501,6 +507,8 @@ export function statusView(store: Store, taskId?: string): StatusView {
       worktree: r.worktree_path,
       workspace: r.workspace_id,
       commit: r.verified_commit,
+      integrated_commit: r.integrated_commit ?? null,
+      integration_branch: r.integration_branch ?? null,
       attempt: r.attempt,
       depends_on: r.contract.depends_on,
       blockers,
@@ -509,6 +517,7 @@ export function statusView(store: Store, taskId?: string): StatusView {
 
   const summary = {
     total: tasks.length,
+    integrated: tasks.filter((t) => t.dag_status === "integrated").length,
     verified: tasks.filter((t) => t.dag_status === "verified").length,
     active: tasks.filter((t) => t.dag_status === "active").length,
     ready: tasks.filter((t) => t.dag_status === "ready").length,
