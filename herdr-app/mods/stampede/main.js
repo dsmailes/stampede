@@ -169,6 +169,7 @@ function buildWorkerPrompt(task, baseBranch, sameCheckout) {
       `Rules:`,
       `- Edit ONLY files matching your write_scope: ${scope}`,
       `- Do not touch files owned by other parallel workers.`,
+      `- Do not commit, push, or switch branches: other workers share this checkout, so the owner commits at the end.`,
       ``,
       `Task instructions:`,
       task.request,
