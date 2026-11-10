@@ -178,6 +178,22 @@ function buildWorkerPrompt(task, baseBranch, sameCheckout) {
   ].join("\n");
 }
 
+function argvForTask(agentObj) {
+  const base = Array.isArray(agentObj?.run) && agentObj.run.length
+    ? [...agentObj.run]
+    : [agentObj?.key === "antigravity" ? "agy" : (agentObj?.key || "claude")];
+  if (base[0] === "antigravity") base[0] = "agy";
+  const bin = (base[0] || "").split("/").pop();
+  if (
+    (bin === "agy" || agentObj?.key === "antigravity" || bin === "gemini" || agentObj?.key === "gemini") &&
+    !base.includes("-i") &&
+    !base.includes("--prompt-interactive")
+  ) {
+    base.push("-i");
+  }
+  return base;
+}
+
 export default class StampedeMod extends View {
   init(_props, cx) {
     this.agents = [];
@@ -319,7 +335,7 @@ export default class StampedeMod extends View {
       name: activeRun.leaderTabName,
       space: activeSpace?.id,
       folder,
-      argv: leaderAgent.run,
+      argv: argvForTask(leaderAgent),
       task: prompt,
     });
 
@@ -414,7 +430,7 @@ export default class StampedeMod extends View {
             name: task.tabName,
             space: updated.spaceId,
             folder: updated.repo,
-            argv: agentObj.run,
+            argv: argvForTask(agentObj),
             task: workerPrompt,
           });
         } else {
@@ -430,7 +446,7 @@ export default class StampedeMod extends View {
             folder: wtPath,
             machine: updated.machine,
             tab: task.tabName,
-            argv: agentObj.run,
+            argv: argvForTask(agentObj),
             task: workerPrompt,
           });
         }
