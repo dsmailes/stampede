@@ -12,6 +12,7 @@ import { createGitAdapter } from "./adapters/git.js";
 import { Store } from "./storage/store.js";
 import type { TaskContract } from "./storage/contract.js";
 import {
+  initProject,
   planTask,
   planTasks,
   runTask,
@@ -26,7 +27,7 @@ import {
   type PlanInput,
 } from "./coordinator.js";
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.6.0";
 
 const BOOLEAN_FLAGS = new Set([
   "dry-run",
@@ -39,6 +40,7 @@ const BOOLEAN_FLAGS = new Set([
   "approve",
   "retry-failed",
   "force-fence",
+  "apply",
 ]);
 
 export function parseArgs(argv: string[]): { pos: string[]; opts: Record<string, string | true> } {
@@ -88,6 +90,11 @@ async function main(): Promise<number> {
   const log = (o: unknown) => console.log(JSON.stringify(o, null, 2));
 
   switch (action) {
+    case "init": {
+      const res = await initProject({ repo, apply: opts.apply === true });
+      log(res);
+      return 0;
+    }
     case "plan": {
       const specArg = str(opts.spec) ?? process.env.STAMPEDE_SPEC;
       const harness = str(opts.harness) ?? detectHarness();

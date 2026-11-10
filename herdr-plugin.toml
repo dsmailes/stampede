@@ -1,6 +1,6 @@
 id = "community.stampede"
 name = "Stampede"
-version = "0.1.0"
+version = "0.6.0"
 min_herdr_version = "0.9.3"
 description = "Parallel, worktree-isolated multi-harness coding coordinator"
 platforms = ["linux", "macos", "windows"]
@@ -12,12 +12,46 @@ command = ["npm", "ci"]
 command = ["npm", "run", "build"]
 
 [[actions]]
+id = "init"
+title = "Stampede: Initialize Project"
+contexts = ["workspace"]
+command = ["node", "dist/cli.js", "init"]
+
+[[actions]]
 id = "plan"
-title = "Stampede: Plan"
+title = "Stampede: Plan Tasks"
 contexts = ["workspace"]
 command = ["node", "dist/cli.js", "plan"]
+
+[[actions]]
+id = "run"
+title = "Stampede: Run Ready Tasks"
+contexts = ["workspace"]
+command = ["node", "dist/cli.js", "run", "--all"]
+
+[[actions]]
+id = "integrate"
+title = "Stampede: Integrate Verified Tasks"
+contexts = ["workspace"]
+command = ["node", "dist/cli.js", "integrate"]
 
 [[actions]]
 id = "status"
 title = "Stampede: Status"
 command = ["node", "dist/cli.js", "status"]
+
+[[actions]]
+id = "pause"
+title = "Stampede: Pause Assignments"
+command = ["node", "dist/cli.js", "pause"]
+
+[[actions]]
+id = "resume"
+title = "Stampede: Reconcile & Resume"
+contexts = ["workspace"]
+command = ["node", "dist/cli.js", "resume"]
+
+[[actions]]
+id = "stop"
+title = "Stampede: Stop Safely"
+command = ["node", "dist/cli.js", "stop"]

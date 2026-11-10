@@ -480,6 +480,7 @@ export async function runTasks(d: Deps, o: ConcurrentRunOptions): Promise<Concur
 }
 
 export { integrateTasks, DEFAULT_INTEGRATION_BRANCH, type IntegrationOptions, type IntegrationRunResult } from "./integration.js";
+export { initProject, SWARM_POLICY_MARKER_START, SWARM_POLICY_MARKER_END, type InitOptions, type InitResult } from "./init.js";
 export {
   reconcile,
   fenceWorker,
