@@ -207,6 +207,9 @@ function cleanAndJoinFromBrace(slice: string, joinInsertedSpace: boolean): strin
     }
     const prev = out[out.length - 1]!;
     const next = part[0]!;
+    const lastQuote = out.lastIndexOf('"');
+    const afterQuote = lastQuote >= 0 ? out.slice(lastQuote + 1) : "";
+    const inSpacedProse = afterQuote.includes(" ");
     const structural =
       prev === "{" ||
       prev === "[" ||
@@ -218,7 +221,7 @@ function cleanAndJoinFromBrace(slice: string, joinInsertedSpace: boolean): strin
       next === "," ||
       next === ":" ||
       next === '"';
-    if (structural || !joinInsertedSpace) {
+    if (structural || (!joinInsertedSpace && !inSpacedProse)) {
       out += part;
     } else {
       out += ` ${part}`;

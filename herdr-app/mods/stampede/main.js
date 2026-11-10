@@ -1,7 +1,7 @@
 // Stampede Mod for Herdr.app:
-// 1. Sign into any coding harness in a focused Herdr tab.
-// 2. Choose the Leader harness and parallel Worker harness pool.
-// 3. Launch a coordinated Stampede: Leader planning tab -> parallel worktree Spaces -> git verification & integration.
+// - Dialog mode (Cmd+Shift+S / Start Stampede): Sign into harnesses, pick Leader & Worker pool, and start.
+// - Live Dashboard mode (split pane beside Leader tab): Watches Leader for approved STAMPEDE_PLAN_<token>:,
+//   automatically dispatches parallel workers (isolated git worktrees or same-checkout tabs), and shows live status.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
@@ -9,7 +9,7 @@ import {
   knownAgents,
   spaces,
   panes,
-  terminals,
+  agents,
   run,
   exec,
   hc,
@@ -17,6 +17,7 @@ import {
   theme,
   props,
   closeOverlay,
+  openOverlay,
   notify,
   shared,
   setShared,
@@ -80,6 +81,38 @@ function parseBalancedJson(slice) {
   return null;
 }
 
+function smartJoinWrappedJson(fromBrace) {
+  const lines = fromBrace
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^[\s│┃▏▕┆╎•*>]+/g, "").replace(/[\s│┃▏▕┆╎]+$/g, ""));
+  let out = "";
+  for (const part of lines) {
+    if (!part) continue;
+    if (!out) {
+      out = part;
+      continue;
+    }
+    const prev = out[out.length - 1];
+    const next = part[0];
+    const lastQuote = out.lastIndexOf('"');
+    const afterQuote = lastQuote >= 0 ? out.slice(lastQuote + 1) : "";
+    const inSpacedProse = afterQuote.includes(" ");
+    const structural =
+      prev === "{" ||
+      prev === "[" ||
+      prev === "," ||
+      prev === ":" ||
+      prev === '"' ||
+      next === "}" ||
+      next === "]" ||
+      next === "," ||
+      next === ":" ||
+      next === '"';
+    out += !structural && inSpacedProse ? ` ${part}` : part;
+  }
+  return out;
+}
+
 function extractPlanMarker(text, prefix) {
   if (!text || !prefix) return null;
   let searchFrom = text.length;
@@ -95,13 +128,8 @@ function extractPlanMarker(text, prefix) {
     const fromBrace = after.slice(brace);
     const direct = parseBalancedJson(fromBrace);
     if (direct) return direct;
-    const joined = fromBrace
-      .split(/\r?\n/)
-      .map((l) => l.replace(/^[\s│┃▏▕┆╎•*>]+/g, "").replace(/[\s│┃▏▕┆╎]+$/g, ""))
-      .filter(Boolean)
-      .join("");
-    const wrapped = parseBalancedJson(joined);
-    if (wrapped) return wrapped;
+    const smart = parseBalancedJson(smartJoinWrappedJson(fromBrace));
+    if (smart) return smart;
   }
   return null;
 }
@@ -125,8 +153,19 @@ function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
   return lines.join("\n");
 }
 
-function buildWorkerPrompt(task, baseBranch) {
+function buildWorkerPrompt(task, baseBranch, sameCheckout) {
   const scope = (task.write_scope ?? ["**"]).join(", ");
+  if (sameCheckout) {
+    return [
+      `You are a Stampede Worker executing task "${task.id}" (${task.title || task.id}).`,
+      `Rules:`,
+      `- Edit ONLY files matching your write_scope: ${scope}`,
+      `- Do not touch files owned by other parallel workers.`,
+      ``,
+      `Task instructions:`,
+      task.request,
+    ].join("\n");
+  }
   return [
     `You are a Stampede Worker executing task "${task.id}" (${task.title || task.id}) in an isolated Git worktree on branch stampede/${task.id} (base: ${baseBranch}).`,
     `Rules:`,
@@ -147,11 +186,13 @@ export default class StampedeMod extends View {
     this.error = "";
     this.statusMsg = "";
     this.busy = false;
+    this.dispatching = false;
     this.handle = cx.focus_handle();
 
     const saved = shared(SETUP_KEY) ?? {};
     this.leader = typeof saved.leader === "string" ? saved.leader : "claude";
     this.workers = Array.isArray(saved.workers) && saved.workers.length ? [...saved.workers] : ["claude", "codex"];
+    this.isolation = saved.isolation === "tabs" ? "tabs" : "worktrees";
 
     this.goalText = "";
     this.goalInput = InputState.new({
@@ -165,6 +206,7 @@ export default class StampedeMod extends View {
 
     cx.spawn(async (cx) => {
       await this.refreshContext(cx);
+      this.pollActiveRun(cx);
     });
 
     cx.timer.every(2500, (cx) => {
@@ -199,7 +241,7 @@ export default class StampedeMod extends View {
   }
 
   saveSetup() {
-    setShared(SETUP_KEY, { leader: this.leader, workers: this.workers });
+    setShared(SETUP_KEY, { leader: this.leader, workers: this.workers, isolation: this.isolation });
   }
 
   selectLeader(key, cx) {
@@ -216,6 +258,12 @@ export default class StampedeMod extends View {
     } else {
       this.workers = [...this.workers, key];
     }
+    this.saveSetup();
+    cx.notify();
+  }
+
+  toggleIsolation(mode, cx) {
+    this.isolation = mode;
     this.saveSetup();
     cx.notify();
   }
@@ -258,6 +306,7 @@ export default class StampedeMod extends View {
       machine: activeSpace?.machine ?? null,
       leader: this.leader,
       workers: [...this.workers],
+      isolation: this.isolation,
       phase: "planning",
       leaderTabName: `Leader (${leaderAgent.name})`,
       dispatched: false,
@@ -265,8 +314,6 @@ export default class StampedeMod extends View {
       startedAt: Date.now(),
     };
     setShared(RUN_KEY, activeRun);
-
-    if (props()?.overlay) closeOverlay(props().overlay);
 
     run("tab.new", {
       name: activeRun.leaderTabName,
@@ -276,9 +323,18 @@ export default class StampedeMod extends View {
       task: prompt,
     });
 
+    // Open the live Stampede dashboard split beside the Leader tab BEFORE closing the dialog overlay!
+    run("pane.split", {
+      direction: "right",
+      mod: "stampede",
+      props: { mode: "dashboard" },
+    });
+
+    if (props()?.overlay) closeOverlay(props().overlay);
+
     notify({
       title: `Stampede Leader (${leaderAgent.name}) Started`,
-      body: "Approve the plan in the Leader tab to automatically launch parallel worktree workers.",
+      body: "Approve the plan in the Leader tab; the Stampede pane on the right will launch workers automatically.",
       level: "info",
     });
     cx.notify();
@@ -286,9 +342,8 @@ export default class StampedeMod extends View {
 
   pollActiveRun(cx) {
     const activeRun = shared(RUN_KEY);
-    if (!activeRun || activeRun.dispatched || activeRun.phase !== "planning") return;
+    if (!activeRun || activeRun.dispatched || activeRun.phase !== "planning" || this.dispatching) return;
 
-    // Find the Leader terminal in the active space
     const space = spaces().find((s) => s.id === activeRun.spaceId) ?? spaces().find((s) => s.active);
     const leaderTab = space?.tabs?.find((t) => t.name === activeRun.leaderTabName);
     const leaderPane = leaderTab && panes().find((p) => p.tab === leaderTab.id && p.terminal);
@@ -296,6 +351,7 @@ export default class StampedeMod extends View {
     if (!termAddr) return;
 
     cx.spawn(async (cx) => {
+      if (this.dispatching) return;
       try {
         const res = await hc(["read", "--lines", "120", termAddr]);
         if (res.code !== 0 || !res.stdout) return;
@@ -310,59 +366,87 @@ export default class StampedeMod extends View {
 
   async dispatchWorkers(activeRun, plan, cx) {
     const current = shared(RUN_KEY);
-    if (!current || current.id !== activeRun.id || current.dispatched) return;
+    if (!current || current.id !== activeRun.id || current.dispatched || this.dispatching) return;
+    this.dispatching = true;
+
+    const wantsSameCheckout =
+      current.isolation === "tabs" ||
+      plan.tasks.some((t) => /in this same checkout|do not commit/i.test(String(t.request ?? "")));
 
     const updated = {
       ...current,
       dispatched: true,
       phase: "running",
+      sameCheckout: wantsSameCheckout,
       title: plan.title || "Stampede Plan",
-      tasks: plan.tasks.map((t, idx) => ({
-        id: (t.id || `task-${idx + 1}`).replace(/[^A-Za-z0-9._-]+/g, "-"),
-        title: t.title || t.id || `Task ${idx + 1}`,
-        request: t.request || t.description || "",
-        write_scope: Array.isArray(t.write_scope) ? t.write_scope : ["**"],
-        preferred_harness: t.preferred_harness || t.harness || current.workers[idx % current.workers.length] || current.leader,
-        status: "running",
-      })),
+      tasks: plan.tasks.map((t, idx) => {
+        const id = (t.id || `task-${idx + 1}`).replace(/[^A-Za-z0-9._-]+/g, "-");
+        const harness = t.preferred_harness || t.harness || current.workers[idx % current.workers.length] || current.leader;
+        return {
+          id,
+          title: t.title || id,
+          request: t.request || t.description || "",
+          write_scope: Array.isArray(t.write_scope) ? t.write_scope : ["**"],
+          preferred_harness: harness,
+          tabName: `${id} (${harness})`,
+          branch: `stampede/${id}`,
+        };
+      }),
     };
     setShared(RUN_KEY, updated);
     cx.notify();
 
-    const userHome = home();
-    const baseRes = await gitExec(updated.repo, ["rev-parse", "--abbrev-ref", "HEAD"], updated.machine);
-    const baseBranch = baseRes.ok && baseRes.out ? baseRes.out : "HEAD";
+    try {
+      const userHome = home();
+      const baseRes = await gitExec(updated.repo, ["rev-parse", "--abbrev-ref", "HEAD"], updated.machine);
+      const baseBranch = baseRes.ok && baseRes.out ? baseRes.out : "HEAD";
 
-    for (const task of updated.tasks) {
-      const branch = `stampede/${task.id}`;
-      const slug = branch.replace(/[^A-Za-z0-9._-]+/g, "-");
-      const wtPath = `${userHome}/.herdr/worktrees/${updated.repoName}/${slug}`;
-      const exists = (await gitExec(updated.repo, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], updated.machine)).ok;
-      const addArgs = exists ? ["worktree", "add", wtPath, branch] : ["worktree", "add", "-b", branch, wtPath, baseBranch];
-      await gitExec(updated.repo, addArgs, updated.machine);
+      for (const task of updated.tasks) {
+        const agentObj = this.agents.find((a) => a.key === task.preferred_harness) ?? {
+          key: task.preferred_harness,
+          name: task.preferred_harness,
+          run: [task.preferred_harness],
+        };
+        const workerPrompt = buildWorkerPrompt(task, baseBranch, wantsSameCheckout);
 
-      const agentObj = this.agents.find((a) => a.key === task.preferred_harness) ?? {
-        key: task.preferred_harness,
-        name: task.preferred_harness,
-        run: [task.preferred_harness],
-      };
-      const workerPrompt = buildWorkerPrompt(task, baseBranch);
+        if (wantsSameCheckout) {
+          run("tab.new", {
+            name: task.tabName,
+            space: updated.spaceId,
+            folder: updated.repo,
+            argv: agentObj.run,
+            task: workerPrompt,
+          });
+        } else {
+          const slug = task.branch.replace(/[^A-Za-z0-9._-]+/g, "-");
+          const wtPath = `${userHome}/.herdr/worktrees/${updated.repoName}/${slug}`;
+          const exists = (await gitExec(updated.repo, ["show-ref", "--verify", "--quiet", `refs/heads/${task.branch}`], updated.machine)).ok;
+          const addArgs = exists
+            ? ["worktree", "add", wtPath, task.branch]
+            : ["worktree", "add", "-b", task.branch, wtPath, baseBranch];
+          await gitExec(updated.repo, addArgs, updated.machine);
 
-      run("space.new", {
-        folder: wtPath,
-        machine: updated.machine,
-        tab: `${task.id} (${agentObj.name})`,
-        argv: agentObj.run,
-        task: workerPrompt,
+          run("space.new", {
+            folder: wtPath,
+            machine: updated.machine,
+            tab: task.tabName,
+            argv: agentObj.run,
+            task: workerPrompt,
+          });
+        }
+      }
+
+      notify({
+        title: `Stampede Dispatched (${updated.tasks.length} workers)`,
+        body: wantsSameCheckout
+          ? `Launched ${updated.tasks.length} parallel worker tabs in ${updated.repoName}.`
+          : `Launched ${updated.tasks.length} isolated worktree spaces in parallel.`,
+        level: "success",
       });
+    } finally {
+      this.dispatching = false;
+      cx.notify();
     }
-
-    notify({
-      title: `Stampede Dispatched (${updated.tasks.length} workers)`,
-      body: `Launched ${updated.tasks.length} isolated worktree spaces in parallel.`,
-      level: "success",
-    });
-    cx.notify();
   }
 
   async integrateBranches(cx) {
@@ -387,8 +471,7 @@ export default class StampedeMod extends View {
 
       let mergedCount = 0;
       for (const task of activeRun.tasks) {
-        const branch = `stampede/${task.id}`;
-        const merge = await gitExec(intPath, ["merge", "--no-ff", "-m", `feat(stampede): integrate ${task.id}`, branch], on);
+        const merge = await gitExec(intPath, ["merge", "--no-ff", "-m", `feat(stampede): integrate ${task.id}`, task.branch], on);
         if (merge.ok) mergedCount++;
       }
 
@@ -404,6 +487,175 @@ export default class StampedeMod extends View {
     }
     this.busy = false;
     cx.notify();
+  }
+
+  findWorkerLiveStatus(activeRun, task) {
+    const allSpaces = spaces();
+    const allPanes = panes();
+    for (const s of allSpaces) {
+      for (const tb of s.tabs ?? []) {
+        if (tb.name === task.tabName || tb.name.startsWith(`${task.id} (`)) {
+          const p = allPanes.find((x) => x.tab === tb.id && x.terminal);
+          return {
+            spaceId: s.id,
+            tabId: tb.id,
+            terminal: p?.terminal ?? null,
+            status: tb.status || p?.status || "idle",
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  renderDashboard(t, activeRun) {
+    const isPlanning = activeRun.phase === "planning" && !activeRun.dispatched;
+    return v_flex()
+      .id("stampede-dashboard")
+      .size_full()
+      .p(14)
+      .gap(10)
+      .bg(t.surface)
+      .text_size(12.5)
+      .child(
+        h_flex()
+          .justify_between()
+          .items_center()
+          .child(
+            v_flex()
+              .gap(2)
+              .child(div().text_size(14.5).font_semibold().text_color(t.foreground).child("Stampede Live Coordinator"))
+              .child(div().text_size(11).text_color(t.muted).child(`${activeRun.repoName} · Leader: ${activeRun.leader} · Workers: ${activeRun.workers.join(", ")}`)),
+          )
+          .child(
+            div()
+              .id("stampede-reconfigure")
+              .px(8)
+              .py(4)
+              .rounded(6)
+              .bg(t.raised)
+              .text_size(11)
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click(() => openOverlay({ mod: "stampede", kind: "dialog", width: 660, height: 580, props: { mode: "setup" } }))
+              .child("Configure…"),
+          ),
+      )
+      .when(isPlanning, (el) =>
+        el.child(
+          v_flex()
+            .p(12)
+            .gap(8)
+            .rounded(8)
+            .bg(t.raised)
+            .border(1)
+            .border_color(t.accent)
+            .child(
+              h_flex()
+                .gap(8)
+                .items_center()
+                .child(svg("mods/workspace-chrome/spinner.svg").size(13).text_color(t.working).spin(900))
+                .child(div().font_semibold().text_color(t.foreground).child(`Step 1: Planning with ${activeRun.leaderTabName}`)),
+            )
+            .child(
+              div()
+                .text_size(11.5)
+                .text_color(t.muted)
+                .child(`Discuss your task in the "${activeRun.leaderTabName}" pane and reply to approve the plan. As soon as ${activeRun.leader} outputs ${activeRun.marker}, Stampede will automatically launch the parallel workers.`),
+            ),
+        ),
+      )
+      .when(!isPlanning, (el) =>
+        el
+          .child(
+            v_flex()
+              .p(10)
+              .gap(4)
+              .rounded(8)
+              .bg(t.raised)
+              .child(div().font_semibold().text_color(t.foreground).child(activeRun.title || "Approved Stampede Plan"))
+              .child(
+                div()
+                  .text_size(11)
+                  .text_color(t.muted)
+                  .child(
+                    activeRun.sameCheckout
+                      ? `${activeRun.tasks.length} parallel worker tabs running in ${activeRun.repoName} (disjoint write_scope)`
+                      : `${activeRun.tasks.length} parallel worker spaces running in isolated Git worktrees`,
+                  ),
+              ),
+          )
+          .child(
+            div()
+              .relative()
+              .flex_1()
+              .min_h(0)
+              .child(
+                v_flex()
+                  .id("stampede-task-list")
+                  .size_full()
+                  .gap(8)
+                  .overflow_y_scroll()
+                  .children(
+                    (activeRun.tasks ?? []).map((task) => {
+                      const live = this.findWorkerLiveStatus(activeRun, task);
+                      const st = live?.status ?? "working";
+                      const badgeColor = st === "working" ? t.working : st === "blocked" ? t.blocked : st === "done" ? t.done : t.muted;
+                      return v_flex()
+                        .id(`task-card-${task.id}`)
+                        .p(10)
+                        .gap(5)
+                        .rounded(8)
+                        .bg(t.background)
+                        .border(1)
+                        .border_color(st === "blocked" ? t.blocked : t.border)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(t.hover))
+                        .on_click(() => {
+                          if (live?.spaceId) run("space.select", { id: live.spaceId });
+                          if (live?.tabId) run("tab.select", { id: live.tabId });
+                        })
+                        .child(
+                          h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                              h_flex()
+                                .gap(7)
+                                .items_center()
+                                .when(st === "working", (d) => d.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)))
+                                .when(st !== "working", (d) => d.child(div().size(8).rounded(4).bg(badgeColor)))
+                                .child(div().font_semibold().text_color(t.foreground).child(`${task.id} · ${task.preferred_harness}`)),
+                            )
+                            .child(div().text_size(11).text_color(badgeColor).child(st)),
+                        )
+                        .child(div().text_size(12).text_color(t.foreground).truncate().child(task.title))
+                        .child(div().text_size(10.5).text_color(t.dim).truncate().child(`scope: ${(task.write_scope ?? []).join(", ")}`));
+                    }),
+                  ),
+              )
+              .child(Scrollbar.vertical("stampede-task-list").absolute().inset_0()),
+          )
+          .when(!activeRun.sameCheckout, (d) =>
+            d.child(
+              div()
+                .id("stampede-dash-integrate")
+                .py(7)
+                .px(12)
+                .rounded(7)
+                .bg(t.accent)
+                .text_size(12)
+                .font_semibold()
+                .text_color(t.accent_foreground)
+                .cursor_pointer()
+                .on_click((_e, cx) => this.integrateBranches(cx))
+                .child("Integrate Verified Branches onto stampede/integration"),
+            ),
+          ),
+      )
+      .when(Boolean(this.statusMsg), (el) => el.child(div().text_size(11.5).text_color(t.done).child(this.statusMsg)))
+      .when(Boolean(this.error), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(this.error)));
   }
 
   renderAgentRow(t, a) {
@@ -484,10 +736,14 @@ export default class StampedeMod extends View {
 
   render() {
     const t = theme();
+    const activeRun = shared(RUN_KEY);
+    if (props()?.mode === "dashboard" && activeRun) {
+      return this.renderDashboard(t, activeRun);
+    }
+
     const installed = this.agents.filter((a) => a.installed);
     const uninstalled = this.agents.filter((a) => !a.installed).slice(0, 4);
     const shownAgents = [...installed, ...uninstalled];
-    const activeRun = shared(RUN_KEY);
 
     return v_flex()
       .id("stampede-root")
@@ -549,7 +805,36 @@ export default class StampedeMod extends View {
               .text_color(t.foreground)
               .child(`Leader: ${this.leader}   ·   Parallel Workers: ${this.workers.join(", ")}`),
           )
-          .child(div().text_size(11).text_color(t.dim).child("Click 'Sign in / Open' on any harness to log in")),
+          .child(
+            h_flex()
+              .gap(6)
+              .child(
+                div()
+                  .id("iso-wt")
+                  .px(7)
+                  .py(2)
+                  .rounded(5)
+                  .bg(this.isolation === "worktrees" ? t.accent : t.surface)
+                  .text_size(10.5)
+                  .text_color(this.isolation === "worktrees" ? t.accent_foreground : t.muted)
+                  .cursor_pointer()
+                  .on_click((_e, cx) => this.toggleIsolation("worktrees", cx))
+                  .child("Worktrees"),
+              )
+              .child(
+                div()
+                  .id("iso-tabs")
+                  .px(7)
+                  .py(2)
+                  .rounded(5)
+                  .bg(this.isolation === "tabs" ? t.accent : t.surface)
+                  .text_size(10.5)
+                  .text_color(this.isolation === "tabs" ? t.accent_foreground : t.muted)
+                  .cursor_pointer()
+                  .on_click((_e, cx) => this.toggleIsolation("tabs", cx))
+                  .child("Same-Checkout Tabs"),
+              ),
+          ),
       )
       .child(
         div()
@@ -566,37 +851,6 @@ export default class StampedeMod extends View {
               .when(this.loadingAgents, (el) => el.child(div().p(10).text_color(t.dim).child("Detecting installed harnesses…"))),
           )
           .child(Scrollbar.vertical("stampede-agents").absolute().inset_0()),
-      )
-      .when(Boolean(activeRun && activeRun.tasks?.length), (el) =>
-        el.child(
-          v_flex()
-            .p(10)
-            .gap(6)
-            .rounded(7)
-            .bg(t.surface)
-            .border(1)
-            .border_color(t.border)
-            .child(
-              h_flex()
-                .justify_between()
-                .items_center()
-                .child(div().text_size(12).font_semibold().text_color(t.foreground).child(`Active Stampede: ${activeRun.title} (${activeRun.tasks.length} tasks)`))
-                .child(
-                  div()
-                    .id("stampede-integrate")
-                    .px(10)
-                    .py(4)
-                    .rounded(6)
-                    .bg(t.accent)
-                    .text_size(11.5)
-                    .font_semibold()
-                    .text_color(t.accent_foreground)
-                    .cursor_pointer()
-                    .on_click((_e, cx) => this.integrateBranches(cx))
-                    .child("Integrate onto stampede/integration"),
-                ),
-            ),
-        ),
       )
       .child(
         Input.new(this.goalInput)
@@ -615,7 +869,7 @@ export default class StampedeMod extends View {
         h_flex()
           .justify_between()
           .items_center()
-          .child(div().text_size(11).text_color(t.dim).child("Opens Leader tab → waits for your plan approval → spawns worktree workers"))
+          .child(div().text_size(11).text_color(t.dim).child("Opens Leader tab + live Stampede dashboard on the right"))
           .child(
             div()
               .id("stampede-start")
