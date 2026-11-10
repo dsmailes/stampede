@@ -27,7 +27,7 @@ import {
   formatStatus,
   type PlanInput,
 } from "./coordinator.js";
-import { runStampedeConsole } from "./console.js";
+import { runStampedeConsole, installHerdrAppMod } from "./console.js";
 
 export const VERSION = "0.6.0";
 
@@ -92,6 +92,13 @@ async function main(): Promise<number> {
   const log = (o: unknown) => console.log(JSON.stringify(o, null, 2));
 
   switch (action) {
+    case "install": {
+      const res = installHerdrAppMod({
+        appHome: str(opts["app-home"]),
+      });
+      log(res);
+      return 0;
+    }
     case "open-stampede":
     case "start": {
       if (process.env.HERDR_PLUGIN_ACTION_ID === "open-stampede" || opts.pane === true) {

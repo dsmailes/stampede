@@ -5,8 +5,10 @@
 // 4. Automatic parallel worktree execution (`runTasks`) + serial integration (`integrateTasks`).
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
 import { HerdrAdapter, type StartOutcome } from "./adapters/herdr.js";
 import { createGitAdapter, type GitAdapter } from "./adapters/git.js";
@@ -840,3 +842,78 @@ export async function runStampedeConsole(opts: {
     rl.close();
   }
 }
+
+// ---------- Herdr.app Desktop GPUI Mod Installer ----------
+
+export interface InstallHerdrAppModOptions {
+  appHome?: string;
+  pluginRoot?: string;
+  platform?: NodeJS.Platform;
+}
+
+export interface InstallHerdrAppModResult {
+  appHome: string;
+  modDir: string;
+  keysUpdated: boolean;
+  paletteUpdated: boolean;
+  shortcut: string;
+}
+
+export function installHerdrAppMod(opts: InstallHerdrAppModOptions = {}): InstallHerdrAppModResult {
+  const appHome = opts.appHome ?? process.env.HERDR_APP_HOME ?? join(homedir(), ".config", "herdr-app");
+  const defaultPluginRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+  const pluginRoot = opts.pluginRoot ?? defaultPluginRoot;
+  const srcModDir = join(pluginRoot, "herdr-app", "mods", "stampede");
+  const destModDir = join(appHome, "mods", "stampede");
+
+  mkdirSync(destModDir, { recursive: true });
+  copyFileSync(join(srcModDir, "mod.json"), join(destModDir, "mod.json"));
+  copyFileSync(join(srcModDir, "main.js"), join(destModDir, "main.js"));
+
+  // Merge shortcut into keys.json without overwriting existing bindings.
+  const keysPath = join(appHome, "keys.json");
+  const isMac = (opts.platform ?? process.platform) === "darwin";
+  const shortcut = isMac ? "cmd-shift-s" : "ctrl-shift-s";
+  let keysUpdated = false;
+  let keysObj: Record<string, Record<string, unknown>> = { global: {} };
+  if (existsSync(keysPath)) {
+    try {
+      keysObj = JSON.parse(readFileSync(keysPath, "utf8")) as Record<string, Record<string, unknown>>;
+    } catch {
+      keysObj = { global: {} };
+    }
+  }
+  if (!keysObj.global || typeof keysObj.global !== "object") {
+    keysObj.global = {};
+  }
+  const hasBinding = Object.values(keysObj.global).some((v) => v === "mod.open:stampede");
+  if (!hasBinding && !(shortcut in keysObj.global)) {
+    keysObj.global[shortcut] = "mod.open:stampede";
+    writeFileSync(keysPath, JSON.stringify(keysObj, null, 2) + "\n", "utf8");
+    keysUpdated = true;
+  }
+
+  // Register "Start Stampede" in frame/palette/main.js if present.
+  const palettePath = join(appHome, "frame", "palette", "main.js");
+  let paletteUpdated = false;
+  if (existsSync(palettePath)) {
+    const src = readFileSync(palettePath, "utf8");
+    const entryLine = `  ["mod.open", { name: "stampede" }, "Agent", "Start Stampede", "stampede swarm parallel multi harness leader"],`;
+    if (!src.includes(`"Start Stampede"`)) {
+      const target = `  ["agent.next", {}, "Agent", "Next agent", ""],`;
+      if (src.includes(target)) {
+        writeFileSync(palettePath, src.replace(target, `${entryLine}\n${target}`), "utf8");
+        paletteUpdated = true;
+      }
+    }
+  }
+
+  return {
+    appHome,
+    modDir: destModDir,
+    keysUpdated,
+    paletteUpdated,
+    shortcut,
+  };
+}
+

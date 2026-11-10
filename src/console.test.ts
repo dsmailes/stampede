@@ -13,6 +13,7 @@ import {
   validateLeaderPlan,
   loginHarnesses,
   runCoordinatedStampede,
+  installHerdrAppMod,
 } from "./console.js";
 import { Store } from "./storage/store.js";
 import { createGitAdapter } from "./adapters/git.js";
@@ -254,3 +255,43 @@ test("console: runCoordinatedStampede opens Leader tab, receives approved plan m
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("console: installHerdrAppMod copies GPUI mod, merges keys.json shortcut, and updates palette entry", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "stampede-herdr-app-"));
+  try {
+    const paletteDir = join(tmp, "frame", "palette");
+    mkdirSync(paletteDir, { recursive: true });
+    writeFileSync(
+      join(paletteDir, "main.js"),
+      `const NAMED = [\n  ["agent.next", {}, "Agent", "Next agent", ""],\n];\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(tmp, "keys.json"),
+      JSON.stringify({ global: { "cmd-p": "mod.open:picker" } }, null, 2),
+      "utf8",
+    );
+
+    const res = installHerdrAppMod({
+      appHome: tmp,
+      pluginRoot: process.cwd(),
+      platform: "darwin",
+    });
+
+    assert.equal(res.keysUpdated, true);
+    assert.equal(res.paletteUpdated, true);
+    assert.equal(res.shortcut, "cmd-shift-s");
+
+    // Re-running is idempotent
+    const res2 = installHerdrAppMod({
+      appHome: tmp,
+      pluginRoot: process.cwd(),
+      platform: "darwin",
+    });
+    assert.equal(res2.keysUpdated, false);
+    assert.equal(res2.paletteUpdated, false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+

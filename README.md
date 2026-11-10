@@ -1,57 +1,62 @@
 # Stampede (`community.stampede`)
 
-**Stampede** is a multi-harness orchestration plugin for [Herdr](https://herdr.dev) (`>= 0.9.3`) that coordinates **any coding harness supported by Herdr** (`claude`, `codex`, `gemini`, `opencode`, `cursor`, `aider`, `amp`, `cline`, `crush`, `droid`, `goose`, `kilocode`, `kimi`, `kiro`, `openhands`, `plandex`, `qwen`, etc.) in parallel using isolated Git worktrees, git ground-truth verification, and serialized integration.
+**Stampede** is a multi-harness orchestration mod & coordinator for [Herdr](https://herdr.dev) that coordinates **any coding harness supported by Herdr** (`claude`, `codex`, `gemini`, `opencode`, `cursor`, `aider`, `amp`, `cline`, `crush`, `droid`, `goose`, `kilocode`, `kimi`, `kiro`, `openhands`, `plandex`, `qwen`, etc.) in parallel using isolated Git worktrees, git ground-truth verification, and serialized integration.
+
+It includes both:
+- **A native Herdr.app GPUI mod** ([`herdr-app/mods/stampede/`](herdr-app/mods/stampede/)) for the Herdr desktop app (`~/.config/herdr-app` + `herdr-core` / `hc`).
+- **A full CLI & Herdr TUI plugin** ([`src/cli.ts`](src/cli.ts), [`herdr-plugin.toml`](herdr-plugin.toml)) backed by SQLite task leases, DAG verification, crash recovery, and rate-limit failover.
 
 ---
 
-## Getting Started in 3 Steps
+## Getting Started in Herdr.app (3 Steps)
 
-### 1. Install the Plugin in Herdr
+### 1. Install the Stampede Mod
 
 ```sh
 git clone https://github.com/ogro/stampede.git
 cd stampede
-npm ci && npm run build
-herdr plugin link "$(pwd)"
+npm ci
+npm run install:herdr
 ```
 
-### 2. Run **"Start Stampede"** in Herdr
+`npm run install:herdr` compiles the project, installs [`herdr-app/mods/stampede/`](herdr-app/mods/stampede/) into `~/.config/herdr-app/mods/stampede/`, binds **`Cmd+Shift+S`** (`Ctrl+Shift+S` on Linux/Windows) in `~/.config/herdr-app/keys.json`, and adds **Start Stampede** to the Herdr command palette.
 
-Open any repository workspace in Herdr and trigger the **Start Stampede** plugin action (or run `herdr plugin action run community.stampede open-stampede`).
+*(If you also use the legacy `herdr` terminal multiplexer, run `herdr plugin link "$(pwd)"`.)*
 
-Stampede opens an interactive **Stampede** tab in your workspace:
-1. **Choose your Leader & Worker harnesses:** Pick which harness acts as your **Leader** (e.g., `claude`) and which harnesses run in parallel as **Workers** (e.g., `codex, gemini, opencode`). Your selection is saved automatically for next time.
-2. **Sign into your harnesses inside Herdr:** If any harness needs first-run sign-in, OAuth, API key entry, or folder-trust approval, Stampede opens a focused **`Sign in: <harness>`** tab in Herdr so you can log in directly, then automatically closes the setup tab once ready. (You can also trigger **Stampede: Sign In to Harnesses** at any time.)
+### 2. Open **Start Stampede** (`Cmd+Shift+S` or `Cmd+Shift+P` → **Start Stampede**)
+
+Inside Herdr.app, press **`Cmd+Shift+S`** (or open the command palette with **`Cmd+Shift+P`** and select **Start Stampede**) to open the **Stampede — Multi-Harness Coordinator** dialog:
+1. **Sign into your harnesses inside Herdr:** Click **Sign in / Open** next to any installed harness (`Claude Code`, `Codex`, `Gemini`, etc.) to open a tab in Herdr and complete login, OAuth, API key setup, or folder-trust approval.
+2. **Choose your Leader & Worker harnesses:** Click **Leader** on the harness you want to plan with, and click **+ Worker** on one or more harnesses to include in your parallel worker pool. Your choices are saved automatically.
 
 ### 3. Plan with the Leader & Watch the Stampede Run
 
-Once your harnesses are ready, Stampede opens a focused **`Leader (<harness>)`** tab:
-- Describe what you want to build or fix in the Leader tab.
-- The Leader explores the repo and proposes a parallel task breakdown with disjoint `write_scope` globs across your Worker harnesses.
-- Tell the Leader you approve the plan. As soon as you approve, Stampede automatically:
-  1. Spawns each Worker harness concurrently in its own isolated Git worktree (`stampede/<task-id>`).
-  2. Verifies each worker's commits and `write_scope` boundaries against Git ground truth.
-  3. Merges all verified worker branches in dependency order onto `stampede/integration`.
+Click **Start Coordinated Stampede →** (optionally typing your goal first):
+- Stampede opens a focused **`Leader (<harness>)`** tab in your space.
+- Discuss what you want to build or fix with the Leader. The Leader inspects the repository in read-only mode and proposes a parallel task breakdown with disjoint `write_scope` globs across your Worker harnesses.
+- Reply to approve the plan. As soon as you approve, Stampede automatically:
+  1. Creates an isolated Git worktree (`~/.herdr/worktrees/<repo>/stampede-<task-id>`) on branch `stampede/<task-id>` for each task.
+  2. Launches each assigned Worker harness concurrently in its own worktree space (nested under your repository in the Herdr Spaces sidebar).
+  3. Lets you merge all verified worker branches onto `stampede/integration` in one click (**Integrate onto `stampede/integration`**).
 
 ---
 
 ## Features
 
-- **Interactive Harness Sign-In & Warmup (`login`):** Automatically installs Herdr integration hooks and opens focused Herdr tabs for any harness that needs interactive login or folder-trust approval.
-- **Conversational Leader Handoff (`start` / `console`):** Discuss your goal naturally with your chosen Leader harness; once approved, the Leader emits a structured `STAMPEDE_PLAN_<token>:` handoff that launches the swarm automatically.
-- **Worktree-Isolated Concurrent Execution (`run`):** Runs parallel worker harnesses in isolated Herdr worktrees on dedicated `stampede/<task-id>` branches pinned to `--base`.
+- **Native Herdr.app GPUI Dialog ([`herdr-app/mods/stampede/main.js`](herdr-app/mods/stampede/main.js)):** Visual harness discovery via `knownAgents()`, 1-click sign-in tabs, persistent Leader/Worker selection, automatic `STAMPEDE_PLAN_<token>:` detection via `hc read`, and parallel worktree space creation.
+- **Interactive Terminal Console (`start` / `console` / `login`):** Full terminal setup and sign-in flow for `herdr` TUI and CLI sessions ([`src/console.ts`](src/console.ts)).
+- **Worktree-Isolated Concurrent Execution (`run`):** Runs parallel worker harnesses in isolated worktrees on dedicated `stampede/<task-id>` branches pinned to `--base`.
 - **Git Ground-Truth Verification:** Never trusts worker self-reports alone; verifies commit ancestry, clean working tree, and `write_scope` boundaries before marking any task `verified`.
 - **Safe Serial Integration (`integrate`):** Merges verified branches in topological order inside an isolated integration worktree onto `stampede/integration` and enforces allowlisted argv-only validation commands (`shell: false`).
 - **Crash Recovery & Stale Worker Fencing (`reconcile`, `pause`, `resume`, `stop`):** Recovers completed commits after coordinator restarts, fences expired/stalled workers before reassignment, and preserves worktrees/branches on failure or `stop`.
 
 ---
 
-## Advanced / Scripting CLI Reference
-
-For headless automation or scripting outside the interactive Herdr console, set `STAMPEDE_ALLOW_LOCAL_STATE=1` (or `HERDR_PLUGIN_STATE_DIR`):
+## CLI Reference
 
 | Action | Usage | Description |
 |---|---|---|
+| `install` | `install [--app-home <path>]` | Install the native Herdr.app GPUI mod (`mods/stampede`), `Cmd+Shift+S` keybinding, and palette entry. |
 | `start` / `console` | `start [--repo <path>] [--workspace <id>] [--request <text>]` | Launch the interactive Stampede setup, sign-in, Leader planning, and parallel execution console. |
 | `login` | `login [--repo <path>] [--workspace <id>]` | Interactively sign into and warm up your configured harnesses in focused Herdr tabs. |
 | `init` | `init [--repo <path>] [--apply]` | Inspect harnesses/skills and propose or apply non-destructive `AGENTS.md` / `CLAUDE.md` policy sections. |
@@ -67,7 +72,8 @@ For headless automation or scripting outside the interactive Herdr console, set 
 
 ## Documentation
 
-- [`docs/herdr-api-mapping.md`](docs/herdr-api-mapping.md) — Verified Herdr CLI `0.9.3` schemas, error codes, and operational behavior.
+- [`herdr-app/RECIPE.md`](herdr-app/RECIPE.md) — Herdr.app mod specification (`herdr.dev/mods` format).
+- [`docs/herdr-api-mapping.md`](docs/herdr-api-mapping.md) — Verified Herdr CLI schemas, error codes, and operational behavior.
 - [`docs/provider-compatibility.md`](docs/provider-compatibility.md) — Herdr harness compatibility matrix, rate-limit handling, and folder-trust behavior.
 - [`skills/swarm-leader/SKILL.md`](skills/swarm-leader/SKILL.md) — Leader harness skill for conversational planning and orchestration.
 - [`templates/AGENTS.swarm.md`](templates/AGENTS.swarm.md) — Delimited project policy template for `AGENTS.md`.
