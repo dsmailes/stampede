@@ -65,6 +65,7 @@ function chooseHarness(
  * exclusive leases for them up to `maxConcurrency` (default 2).
  */
 export function scheduleReady(store: Store, opts: SchedulerOptions = {}): ScheduledLease[] {
+  if (store.getCoordinatorStatus() !== "running") return [];
   const maxConcurrency = opts.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
   if (maxConcurrency <= 0) return [];
 
@@ -92,9 +93,10 @@ export function scheduleReady(store: Store, opts: SchedulerOptions = {}): Schedu
     const harness = chooseHarness(c.preferred_harness, activeByHarness, opts);
     if (!harness) continue;
 
+    const nextAttempt = rec.attempt + 1;
     const suffix = idGen().replace(/[^A-Za-z0-9]/g, "").slice(0, 6) || "worker";
     const workerId = `st-${c.id}-${suffix}`.slice(0, 60);
-    const branch = `stampede/${c.id}`;
+    const branch = nextAttempt > 1 ? `stampede/${c.id}-a${nextAttempt}` : `stampede/${c.id}`;
     const leaseToken = idGen();
     const leaseExpiresAt = now() + leaseMs;
 

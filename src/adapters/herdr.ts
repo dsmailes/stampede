@@ -277,6 +277,11 @@ export class HerdrAdapter {
     await this.exec(["agent", "send-keys", name, ...keys]);
   }
 
+  /** Interrupt / stop an agent session via C-c (used for fencing failed/stale workers). */
+  async stopAgent(name: string): Promise<void> {
+    await this.exec(["agent", "send-keys", name, "C-c"]);
+  }
+
   /** Raw `herdr integration status` text (untrusted; used only for stale-hook warnings). */
   async integrationStatus(): Promise<string> {
     const r = await this.exec(["integration", "status"]);

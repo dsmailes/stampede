@@ -196,7 +196,8 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
   }
 
   const base = await git.headSha(o.repo);
-  const branch = preLeased ? preLeased.branch : `stampede/${c.id}`;
+  const nextAttempt = preLeased ? rec.attempt : rec.attempt + 1;
+  const branch = preLeased ? preLeased.branch : nextAttempt > 1 ? `stampede/${c.id}-a${nextAttempt}` : `stampede/${c.id}`;
   const suffix = preLeased ? preLeased.workerId.split("-").pop() ?? randomUUID().slice(0, 6) : randomUUID().slice(0, 6);
   const workerId = preLeased ? preLeased.workerId : `st-${c.id}-${suffix}`.slice(0, 60);
 
@@ -226,8 +227,12 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
   store.attachWorktree(taskId, { worktreePath: wt.path, branch, workspaceId: wt.workspaceId });
   const where = { workerId, workspaceId: wt.workspaceId, worktreePath: wt.path, branch };
 
+  let startedAgentName: string | undefined;
   // Failures never remove the worktree: it may hold work for a human to inspect.
-  const fail = (reason: string, status: RunStatus = "failed", extra: Record<string, unknown> = {}): RunResult => {
+  const fail = async (reason: string, status: RunStatus = "failed", extra: Record<string, unknown> = {}): Promise<RunResult> => {
+    if (startedAgentName && typeof herdr.stopAgent === "function") {
+      await herdr.stopAgent(startedAgentName).catch(() => {});
+    }
     const report = { outcome: status, reason, base, harness, ...extra };
     store.setReport(taskId, report);
     store.updateState(taskId, "failed", `${status}: ${reason}`);
@@ -250,6 +255,7 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
     const screen = "screen" in started ? trunc(started.screen) : "";
     return fail(`agent did not start (${started.status})`, "failed", { attempts: started.attempts, screen });
   }
+  startedAgentName = started.name;
   store.updateState(taskId, "running", `agent=${started.name} trustAccepted=${started.trustAccepted} attempts=${started.attempts.join(",")}`);
 
   let prePromptStatus: string | undefined;
@@ -426,6 +432,17 @@ export async function runTasks(d: Deps, o: ConcurrentRunOptions): Promise<Concur
 }
 
 export { integrateTasks, DEFAULT_INTEGRATION_BRANCH, type IntegrationOptions, type IntegrationRunResult } from "./integration.js";
+export {
+  reconcile,
+  fenceWorker,
+  pauseCoordinator,
+  resumeCoordinator,
+  stopCoordinator,
+  DEFAULT_MAX_ATTEMPTS,
+  type ReconcileOptions,
+  type ReconcileResult,
+  type StopResult,
+} from "./recovery.js";
 
 export type DagTaskStatus = "ready" | "waiting" | "blocked" | "active" | "verified" | "integrated" | "failed" | "cancelled";
 
@@ -448,6 +465,7 @@ export interface StatusTaskEntry {
 }
 
 export interface StatusView {
+  coordinator_status?: string;
   tasks: StatusTaskEntry[];
   summary: {
     total: number;
@@ -527,6 +545,7 @@ export function statusView(store: Store, taskId?: string): StatusView {
   };
 
   const view: StatusView = {
+    coordinator_status: store.getCoordinatorStatus(),
     tasks,
     summary,
     ready_tasks: tasks.filter((t) => t.dag_status === "ready").map((t) => t.id),

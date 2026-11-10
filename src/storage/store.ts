@@ -17,6 +17,8 @@ export const TASK_STATES = [
 ] as const;
 export type TaskState = (typeof TASK_STATES)[number];
 
+export type CoordinatorStatus = "running" | "paused" | "stopped";
+
 export const TRANSITIONS: Record<TaskState, readonly TaskState[]> = {
   proposed: ["ready", "blocked", "cancelled"],
   ready: ["leased", "blocked", "cancelled"],
@@ -71,9 +73,9 @@ export interface LeaseInfo {
 }
 
 /**
-  * $HERDR_PLUGIN_STATE_DIR/state.db. A local ./.stampede-state fallback is allowed only
-  * for dev/test (NODE_ENV=development|test) or explicit opt-in (STAMPEDE_ALLOW_LOCAL_STATE=1); otherwise throws.
-  */
+ * $HERDR_PLUGIN_STATE_DIR/state.db. A local ./.stampede-state fallback is allowed only
+ * for dev/test (NODE_ENV=development|test) or explicit opt-in (STAMPEDE_ALLOW_LOCAL_STATE=1); otherwise throws.
+ */
 export function defaultDbPath(env: NodeJS.ProcessEnv = process.env): string {
   if (env.HERDR_PLUGIN_STATE_DIR) return join(env.HERDR_PLUGIN_STATE_DIR, "state.db");
   const dev = env.NODE_ENV === "development" || env.NODE_ENV === "test" || env.STAMPEDE_ALLOW_LOCAL_STATE === "1";
@@ -120,6 +122,11 @@ CREATE TABLE IF NOT EXISTS task_events (
   detail TEXT
 );
 CREATE INDEX IF NOT EXISTS task_events_task ON task_events (task_id, id);
+CREATE TABLE IF NOT EXISTS coordinator_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 `;
 
 const ADDED_COLUMNS = [
@@ -138,70 +145,87 @@ export class Store {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new DatabaseSync(path);
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+    const ver = (this.db.prepare("PRAGMA user_version").get() as { user_version: number }).user_version;
+    if (ver > SCHEMA_VERSION) {
+      this.db.close();
+      throw new Error(`unsupported database schema version ${ver} (max supported: ${SCHEMA_VERSION})`);
+    }
     this.db.exec(SCHEMA);
-    this.migrate();
+    this.migrate(ver);
   }
 
-  /** PRAGMA user_version based migration. */
-  private migrate(): void {
-    const row = this.db.prepare("PRAGMA user_version").get() as { user_version: number };
-    if (row.user_version >= SCHEMA_VERSION) return;
-    const have = new Set(
-      (this.db.prepare("PRAGMA table_info(tasks)").all() as { name: string }[]).map((c) => c.name),
-    );
-    for (const col of ADDED_COLUMNS) {
-      if (!have.has(col.split(" ")[0]!)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${col}`);
+  private inTx<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const out = fn();
+      this.db.exec("COMMIT");
+      return out;
+    } catch (e) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch { /* ignore */ }
+      throw e;
     }
-    // If an older table definition lacks 'integrated' in its CHECK constraint, rebuild tasks preserving rows
-    const master = this.db
-      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'")
-      .get() as { sql?: string } | undefined;
-    if (master?.sql && !master.sql.includes("'integrated'")) {
-      this.db.exec(`
-        BEGIN IMMEDIATE;
-        CREATE TABLE tasks_v2 (
-          id TEXT PRIMARY KEY,
-          title TEXT NOT NULL,
-          objective TEXT NOT NULL,
-          depends_on TEXT NOT NULL,
-          write_scope TEXT NOT NULL,
-          read_scope TEXT NOT NULL,
-          acceptance_criteria TEXT NOT NULL,
-          validation_commands TEXT NOT NULL,
-          preferred_harness TEXT NOT NULL,
-          required_skills TEXT NOT NULL,
-          risk TEXT NOT NULL,
-          state TEXT NOT NULL DEFAULT 'proposed' ${STATE_CHECK},
-          worker_id TEXT,
-          worktree_path TEXT,
-          branch TEXT,
-          lease_token TEXT,
-          attempt INTEGER NOT NULL DEFAULT 0,
-          lease_expires_at INTEGER,
-          workspace_id TEXT,
-          report TEXT,
-          verified_commit TEXT,
-          integrated_commit TEXT,
-          integration_branch TEXT
-        );
-        INSERT INTO tasks_v2 (
-          id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
-          validation_commands,preferred_harness,required_skills,risk,state,
-          worker_id,worktree_path,branch,lease_token,attempt,lease_expires_at,
-          workspace_id,report,verified_commit,integrated_commit,integration_branch
-        )
-        SELECT
-          id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
-          validation_commands,preferred_harness,required_skills,risk,state,
-          worker_id,worktree_path,branch,lease_token,attempt,lease_expires_at,
-          workspace_id,report,verified_commit,integrated_commit,integration_branch
-        FROM tasks;
-        DROP TABLE tasks;
-        ALTER TABLE tasks_v2 RENAME TO tasks;
-        COMMIT;
-      `);
-    }
-    this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  }
+
+  /** PRAGMA user_version based migration wrapped in an immediate transaction. */
+  private migrate(ver: number): void {
+    if (ver >= SCHEMA_VERSION) return;
+    this.inTx(() => {
+      const have = new Set(
+        (this.db.prepare("PRAGMA table_info(tasks)").all() as { name: string }[]).map((c) => c.name),
+      );
+      for (const col of ADDED_COLUMNS) {
+        if (!have.has(col.split(" ")[0]!)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${col}`);
+      }
+      const master = this.db
+        .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'")
+        .get() as { sql?: string } | undefined;
+      if (master?.sql && !master.sql.includes("'integrated'")) {
+        this.db.exec(`
+          CREATE TABLE tasks_v2 (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            objective TEXT NOT NULL,
+            depends_on TEXT NOT NULL,
+            write_scope TEXT NOT NULL,
+            read_scope TEXT NOT NULL,
+            acceptance_criteria TEXT NOT NULL,
+            validation_commands TEXT NOT NULL,
+            preferred_harness TEXT NOT NULL,
+            required_skills TEXT NOT NULL,
+            risk TEXT NOT NULL,
+            state TEXT NOT NULL DEFAULT 'proposed' ${STATE_CHECK},
+            worker_id TEXT,
+            worktree_path TEXT,
+            branch TEXT,
+            lease_token TEXT,
+            attempt INTEGER NOT NULL DEFAULT 0,
+            lease_expires_at INTEGER,
+            workspace_id TEXT,
+            report TEXT,
+            verified_commit TEXT,
+            integrated_commit TEXT,
+            integration_branch TEXT
+          );
+          INSERT INTO tasks_v2 (
+            id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
+            validation_commands,preferred_harness,required_skills,risk,state,
+            worker_id,worktree_path,branch,lease_token,attempt,lease_expires_at,
+            workspace_id,report,verified_commit,integrated_commit,integration_branch
+          )
+          SELECT
+            id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
+            validation_commands,preferred_harness,required_skills,risk,state,
+            worker_id,worktree_path,branch,lease_token,attempt,lease_expires_at,
+            workspace_id,report,verified_commit,integrated_commit,integration_branch
+          FROM tasks;
+          DROP TABLE tasks;
+          ALTER TABLE tasks_v2 RENAME TO tasks;
+        `);
+      }
+      this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    });
   }
 
   private logEvent(id: string, from: string | null, to: string, detail?: string): void {
@@ -215,6 +239,26 @@ export class Store {
       ? this.db.prepare("SELECT * FROM task_events WHERE task_id = ? ORDER BY id").all(taskId)
       : this.db.prepare("SELECT * FROM task_events ORDER BY id").all();
     return rows as unknown as TaskEvent[];
+  }
+
+  getCoordinatorStatus(): CoordinatorStatus {
+    const row = this.db
+      .prepare("SELECT value FROM coordinator_meta WHERE key = 'status'")
+      .get() as { value?: string } | undefined;
+    if (row?.value === "paused" || row?.value === "stopped") return row.value;
+    return "running";
+  }
+
+  setCoordinatorStatus(status: CoordinatorStatus, detail?: string): void {
+    this.inTx(() => {
+      const prev = this.getCoordinatorStatus();
+      this.db
+        .prepare(
+          "INSERT INTO coordinator_meta (key, value, updated_at) VALUES ('status', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .run(status, Date.now());
+      this.logEvent("__coordinator__", prev, status, detail);
+    });
   }
 
   /** Record worktree/branch/workspace after a lease is claimed. Only valid while leased. */
@@ -255,19 +299,21 @@ export class Store {
     const errors = validate(c);
     if (errors.length) throw new Error(`invalid contract: ${errors.join("; ")}`);
     if (state !== "proposed" && state !== "ready") throw new Error(`invalid initial state '${state}' (proposed|ready only)`);
-    this.db
-      .prepare(
-        `INSERT INTO tasks (id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
-         validation_commands,preferred_harness,required_skills,risk,state)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-      )
-      .run(
-        c.id, c.title, c.objective, JSON.stringify(c.depends_on), JSON.stringify(c.write_scope),
-        JSON.stringify(c.read_scope), JSON.stringify(c.acceptance_criteria),
-        JSON.stringify(c.validation_commands), c.preferred_harness, JSON.stringify(c.required_skills),
-        c.risk, state,
-      );
-    this.logEvent(c.id, null, state, "inserted");
+    this.inTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO tasks (id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
+           validation_commands,preferred_harness,required_skills,risk,state)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+        )
+        .run(
+          c.id, c.title, c.objective, JSON.stringify(c.depends_on), JSON.stringify(c.write_scope),
+          JSON.stringify(c.read_scope), JSON.stringify(c.acceptance_criteria),
+          JSON.stringify(c.validation_commands), c.preferred_harness, JSON.stringify(c.required_skills),
+          c.risk, state,
+        );
+      this.logEvent(c.id, null, state, "inserted");
+    });
   }
 
   getTask(id: string): TaskRecord | undefined {
@@ -284,25 +330,28 @@ export class Store {
 
   /** Validated transition. Throws on unknown task or illegal transition. Moving to 'ready' clears lease fields. */
   updateState(id: string, to: TaskState, detail?: string): void {
-    const cur = this.getTask(id);
-    if (!cur) throw new Error(`unknown task '${id}'`);
-    if (!canTransition(cur.state, to)) throw new Error(`illegal transition ${cur.state} -> ${to} for '${id}'`);
-    const clear = to === "ready"
-      ? ", worker_id = NULL, worktree_path = NULL, branch = NULL, workspace_id = NULL, lease_token = NULL, lease_expires_at = NULL"
-      : "";
-    // Guard on the observed state so a concurrent change cannot be overwritten.
-    const r = this.db
-      .prepare(`UPDATE tasks SET state = ?${clear} WHERE id = ? AND state = ?`)
-      .run(to, id, cur.state);
-    if (Number(r.changes) !== 1) throw new Error(`concurrent state change for '${id}'`);
-    this.logEvent(id, cur.state, to, detail);
+    this.inTx(() => {
+      const cur = this.getTask(id);
+      if (!cur) throw new Error(`unknown task '${id}'`);
+      if (!canTransition(cur.state, to)) throw new Error(`illegal transition ${cur.state} -> ${to} for '${id}'`);
+      const clear = to === "ready"
+        ? ", worker_id = NULL, worktree_path = NULL, branch = NULL, workspace_id = NULL, lease_token = NULL, lease_expires_at = NULL"
+        : "";
+      const r = this.db
+        .prepare(`UPDATE tasks SET state = ?${clear} WHERE id = ? AND state = ?`)
+        .run(to, id, cur.state);
+      if (Number(r.changes) !== 1) throw new Error(`concurrent state change for '${id}'`);
+      this.logEvent(id, cur.state, to, detail);
+    });
   }
 
   /** Atomic exclusive claim: ready -> leased. Returns true iff this call won. */
   claimLease(id: string, lease: LeaseInfo): boolean {
-    const won = this.claimLeaseRaw(id, lease);
-    if (won) this.logEvent(id, "ready", "leased", `worker=${lease.workerId}`);
-    return won;
+    return this.inTx(() => {
+      const won = this.claimLeaseRaw(id, lease);
+      if (won) this.logEvent(id, "ready", "leased", `worker=${lease.workerId}`);
+      return won;
+    });
   }
 
   private claimLeaseRaw(id: string, lease: LeaseInfo): boolean {

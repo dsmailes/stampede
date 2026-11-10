@@ -11,9 +11,22 @@ import { HerdrAdapter } from "./adapters/herdr.js";
 import { createGitAdapter } from "./adapters/git.js";
 import { Store } from "./storage/store.js";
 import type { TaskContract } from "./storage/contract.js";
-import { planTask, planTasks, runTask, runTasks, integrateTasks, statusView, formatStatus, type PlanInput } from "./coordinator.js";
+import {
+  planTask,
+  planTasks,
+  runTask,
+  runTasks,
+  integrateTasks,
+  reconcile,
+  pauseCoordinator,
+  resumeCoordinator,
+  stopCoordinator,
+  statusView,
+  formatStatus,
+  type PlanInput,
+} from "./coordinator.js";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.4.0";
 
 const BOOLEAN_FLAGS = new Set([
   "dry-run",
@@ -24,6 +37,8 @@ const BOOLEAN_FLAGS = new Set([
   "stop-on-first-failure",
   "text",
   "approve",
+  "retry-failed",
+  "force-fence",
 ]);
 
 export function parseArgs(argv: string[]): { pos: string[]; opts: Record<string, string | true> } {
@@ -148,6 +163,53 @@ async function main(): Promise<number> {
         });
         log(res);
         return res.status === "integrated" || res.status === "empty" ? 0 : 1;
+      } finally {
+        store.close();
+      }
+    }
+    case "pause": {
+      const store = new Store();
+      try {
+        log(pauseCoordinator(store, str(opts.reason)));
+        return 0;
+      } finally {
+        store.close();
+      }
+    }
+    case "resume":
+    case "reconcile": {
+      const store = new Store();
+      try {
+        const deps = { store, herdr: new HerdrAdapter(), git: createGitAdapter() };
+        const recOpts = {
+          repo,
+          maxAttempts: str(opts["max-attempts"]) ? Number(str(opts["max-attempts"])) : undefined,
+          retryFailed: opts["retry-failed"] === true,
+          forceFenceActive: opts["force-fence"] === true,
+        };
+        const recRes = action === "resume"
+          ? await resumeCoordinator(deps, recOpts)
+          : await reconcile(deps, recOpts);
+        log(recRes);
+        if (opts.run === true) {
+          const runRes = await runTasks(deps, {
+            repo, autoApproveTrust: auto, cleanupOnVerified: opts.cleanup === true, warn,
+            maxConcurrency: concurrency, stopOnFirstFailure,
+          });
+          log(runRes);
+          return runRes.status === "verified" ? 0 : 1;
+        }
+        return 0;
+      } finally {
+        store.close();
+      }
+    }
+    case "stop": {
+      const store = new Store();
+      try {
+        const res = await stopCoordinator({ store, herdr: new HerdrAdapter() }, str(opts.reason));
+        log(res);
+        return res.unfenceableWorkers.length === 0 ? 0 : 1;
       } finally {
         store.close();
       }
