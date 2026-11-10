@@ -1,11 +1,14 @@
-// Single-worker coordinator slice. AI proposes (the worker harness edits + commits in its own
-// worktree); this deterministic code performs shared-state actions and VERIFIES via git before
-// marking anything verified. Harness/pane output is untrusted data and is only stored/quoted.
+// Coordinator slice (Phase 1 single-worker + Phase 2 multi-task DAG & concurrent runner).
+// AI proposes (the worker harness edits + commits in its own worktree); this deterministic code
+// performs shared-state actions and VERIFIES via git before marking anything verified.
+// Harness/pane output is untrusted data and is only stored/quoted.
 import { randomUUID } from "node:crypto";
 import { HerdrError, requireApprovalPolicy, type HerdrAdapter, type TrustPolicy, type StartOutcome } from "./adapters/herdr.js";
 import type { GitAdapter } from "./adapters/git.js";
 import { validate, type TaskContract } from "./storage/contract.js";
 import type { Store, TaskRecord } from "./storage/store.js";
+import { validateDag, topologicalOrder, unsatisfiedDeps } from "./task-graph.js";
+import { scheduleReady, DEFAULT_MAX_CONCURRENCY, type ScheduledLease, type SchedulerOptions } from "./scheduler.js";
 
 export const SHARED_RULES = [
   "You are a worker in an isolated git worktree on your own branch.",
@@ -18,22 +21,29 @@ export interface PlanInput {
   request: string;
   writeScope: string[];
   id?: string;
+  title?: string;
+  dependsOn?: string[];
   harness?: string;
   readScope?: string[];
   validationCommands?: string[];
   acceptanceCriteria?: string[];
+  requiredSkills?: string[];
   risk?: TaskContract["risk"];
+}
+
+function isTaskContract(x: PlanInput | TaskContract): x is TaskContract {
+  return "objective" in x && "write_scope" in x;
 }
 
 /** Minimal MVP decomposition: one bounded task per request; write scope must be explicit. */
 export function buildContract(p: PlanInput, harness: string): TaskContract {
-  const request = p.request.trim();
-  const firstLine = request.split(/\r?\n/)[0]!.trim();
+  const request = (p.request ?? "").trim();
+  const firstLine = (p.title ?? request.split(/\r?\n/)[0] ?? "").trim();
   return {
     id: p.id ?? `t-${randomUUID().slice(0, 8)}`,
     title: firstLine.length > 80 ? firstLine.slice(0, 77) + "..." : firstLine,
     objective: request,
-    depends_on: [],
+    depends_on: p.dependsOn ?? [],
     write_scope: p.writeScope,
     read_scope: p.readScope ?? [],
     acceptance_criteria: p.acceptanceCriteria ?? [
@@ -41,21 +51,50 @@ export function buildContract(p: PlanInput, harness: string): TaskContract {
       "Only files within write_scope are modified",
     ],
     validation_commands: p.validationCommands ?? [],
-    preferred_harness: harness,
-    required_skills: [],
+    preferred_harness: p.harness ?? harness,
+    required_skills: p.requiredSkills ?? [],
     risk: p.risk ?? "low",
   };
 }
 
+/**
+ * Validate and persist a multi-task DAG of contracts (or PlanInputs).
+ * Tasks are validated as a DAG (cycles, missing deps, duplicate IDs, scope globs)
+ * and persisted in topological order as 'proposed' -> 'ready'.
+ * With dryRun = true, validates and returns topological order without persisting.
+ */
+export function planTasks(
+  store: Store | undefined,
+  inputs: readonly (PlanInput | TaskContract)[],
+  defaultHarness: string,
+  dryRun = false,
+): TaskContract[] {
+  if (!Array.isArray(inputs) || inputs.length === 0) {
+    throw new Error("invalid task contract: task graph must contain at least one contract");
+  }
+  const contracts: TaskContract[] = inputs.map((item) =>
+    isTaskContract(item) ? item : buildContract(item, item.harness ?? defaultHarness),
+  );
+  const existingIds = !dryRun && store ? store.listTasks().map((r) => r.contract.id) : [];
+  const baseErrors = validate(contracts);
+  const dagErrors = validateDag(contracts, existingIds);
+  const allErrors = dagErrors.length ? dagErrors : baseErrors;
+  if (allErrors.length) {
+    throw new Error(`invalid task contract: ${allErrors.join("; ")}`);
+  }
+  const ordered = topologicalOrder(contracts, existingIds);
+  if (dryRun) return ordered;
+  if (!store) throw new Error("store is required when dryRun is false");
+  for (const c of ordered) {
+    store.insertTask(c, "proposed");
+    store.updateState(c.id, "ready", "validated");
+  }
+  return ordered;
+}
+
 /** Validate, persist as 'proposed' then 'ready'. With dryRun, validate only (nothing persisted). */
 export function planTask(store: Store, p: PlanInput, harness: string, dryRun = false): TaskContract {
-  const c = buildContract(p, harness);
-  const errors = validate(c);
-  if (errors.length) throw new Error(`invalid task contract: ${errors.join("; ")}`);
-  if (dryRun) return c;
-  store.insertTask(c, "proposed");
-  store.updateState(c.id, "ready", "validated");
-  return c;
+  return planTasks(store, [p], harness, dryRun)[0]!;
 }
 
 /** Single-line worker prompt (newlines could submit early in a TUI). Contract is data, JSON-encoded. */
@@ -82,18 +121,34 @@ export interface RunOptions {
   cleanupOnVerified?: boolean;
   warn?: (msg: string) => void;
   leaseMs?: number;
+  /** Pre-claimed lease from the scheduler (skips duplicate claimLease inside runTask). */
+  lease?: ScheduledLease;
 }
 
 export type RunStatus = "verified" | "failed" | "needs_human";
 export interface RunResult {
   status: RunStatus;
   taskId: string;
+  harness?: string;
+  workerId?: string;
   reason?: string;
   commit?: string;
   workspaceId?: string;
   worktreePath?: string;
   branch?: string;
+  changedPaths?: string[];
   report?: Record<string, unknown>;
+}
+
+export interface ConcurrentRunOptions extends Omit<RunOptions, "lease">, SchedulerOptions {
+  /** Stop scheduling further ready tasks after the first worker failure or needs_human. */
+  stopOnFirstFailure?: boolean;
+}
+
+export interface ConcurrentRunResult {
+  status: "verified" | "failed" | "needs_human";
+  results: RunResult[];
+  blockedTaskIds: string[];
 }
 
 export interface Deps {
@@ -115,30 +170,46 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
   const warn = o.warn ?? (() => {});
   const rec = store.getTask(taskId);
   if (!rec) throw new Error(`unknown task '${taskId}'`);
-  if (rec.state !== "ready") throw new Error(`task '${taskId}' is '${rec.state}', expected 'ready'`);
-  const c = rec.contract;
-  const result = (r: Omit<RunResult, "taskId">): RunResult => ({ taskId, ...r });
+
+  const preLeased = o.lease;
+  if (preLeased) {
+    if (preLeased.taskId !== taskId) {
+      throw new Error(`lease taskId '${preLeased.taskId}' does not match '${taskId}'`);
+    }
+    if (rec.state !== "leased" || rec.lease_token !== preLeased.leaseToken) {
+      throw new Error(`task '${taskId}' does not hold expected lease (state='${rec.state}')`);
+    }
+  } else if (rec.state !== "ready") {
+    throw new Error(`task '${taskId}' is '${rec.state}', expected 'ready'`);
+  }
+
+  const c = preLeased ? preLeased.contract : rec.contract;
+  const harness = preLeased ? preLeased.harness : c.preferred_harness;
+  const result = (r: Omit<RunResult, "taskId">): RunResult => ({ taskId, harness, ...r });
 
   // Hook staleness only degrades status detection; git is the authority.
   try {
-    const line = (await herdr.integrationStatus()).split("\n").find((l) => l.startsWith(`${c.preferred_harness}:`));
+    const line = (await herdr.integrationStatus()).split("\n").find((l) => l.startsWith(`${harness}:`));
     if (line && /outdated|stale/i.test(line)) warn(`herdr integration hooks stale (${line.trim()}); agent status may be degraded`);
   } catch (e) {
     warn(`could not check herdr integration status: ${(e as Error).message}`);
   }
 
   const base = await git.headSha(o.repo);
-  const branch = `stampede/${c.id}`;
-  const suffix = randomUUID().slice(0, 6);
-  const workerId = `st-${c.id}-${suffix}`.slice(0, 60);
+  const branch = preLeased ? preLeased.branch : `stampede/${c.id}`;
+  const suffix = preLeased ? preLeased.workerId.split("-").pop() ?? randomUUID().slice(0, 6) : randomUUID().slice(0, 6);
+  const workerId = preLeased ? preLeased.workerId : `st-${c.id}-${suffix}`.slice(0, 60);
 
-  const won = store.claimLease(taskId, {
-    workerId, leaseToken: randomUUID(), branch,
-    leaseExpiresAt: Date.now() + (o.leaseMs ?? 3_600_000),
-  });
-  if (!won) {
-    throw new Error(`lost lease race for '${taskId}'`);
+  if (!preLeased) {
+    const won = store.claimLease(taskId, {
+      workerId, leaseToken: randomUUID(), branch,
+      leaseExpiresAt: Date.now() + (o.leaseMs ?? 3_600_000),
+    });
+    if (!won) {
+      throw new Error(`lost lease race for '${taskId}'`);
+    }
   }
+
   let wt: Awaited<ReturnType<HerdrAdapter["createWorktree"]>>;
   try {
     wt = await herdr.createWorktree({ repo: o.repo, branch, base, label: `${c.id}-${suffix}`.slice(0, 40), focus: false });
@@ -153,11 +224,11 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
     throw new Error("herdr worktree create returned no path");
   }
   store.attachWorktree(taskId, { worktreePath: wt.path, branch, workspaceId: wt.workspaceId });
-  const where = { workspaceId: wt.workspaceId, worktreePath: wt.path, branch };
+  const where = { workerId, workspaceId: wt.workspaceId, worktreePath: wt.path, branch };
 
   // Failures never remove the worktree: it may hold work for a human to inspect.
   const fail = (reason: string, status: RunStatus = "failed", extra: Record<string, unknown> = {}): RunResult => {
-    const report = { outcome: status, reason, base, ...extra };
+    const report = { outcome: status, reason, base, harness, ...extra };
     store.setReport(taskId, report);
     store.updateState(taskId, "failed", `${status}: ${reason}`);
     return result({ status, reason, report, ...where });
@@ -166,7 +237,7 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
   let started: StartOutcome;
   try {
     started = await herdr.startAgent({
-      name: workerId, kind: c.preferred_harness, paneId: wt.rootPaneId,
+      name: workerId, kind: harness, paneId: wt.rootPaneId,
       trustPolicy: policyFor(o), timeoutMs: o.startTimeoutMs, pollAttempts: 20, pollDelayMs: 750,
     });
   } catch (e) {
@@ -209,7 +280,7 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
   try {
     summary = trunc(await herdr.readAgent(started.name, { source: "recent", lines: 40 }), 1500);
   } catch { /* summary is advisory */ }
-  const report: Record<string, unknown> = { agent: started.name, agent_status: promptStatus, base, worker_summary_untrusted: summary };
+  const report: Record<string, unknown> = { agent: started.name, harness, agent_status: promptStatus, base, worker_summary_untrusted: summary };
   store.setReport(taskId, report);
   store.updateState(taskId, "reported", `agent_status=${promptStatus}`);
 
@@ -229,7 +300,8 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
     const uncommitted = await git.changedPaths(wt.path);
     if (uncommitted.length) return bad(`uncommitted changes: ${uncommitted.map((u) => u.path).join(", ")}`);
     const changed = await git.changedPathsSince(wt.path, base);
-    report.changed_paths = changed.map((p) => p.path);
+    const changedPaths = changed.map((p) => p.path);
+    report.changed_paths = changedPaths;
     if (changed.length === 0) return bad("no changes since base");
     const scope = git.checkScope(changed, c.write_scope);
     if (scope.outOfScope.length) return bad(`out-of-scope changes: ${scope.outOfScope.join(", ")}`);
@@ -247,30 +319,232 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
         warn(`verified, but worktree removal failed: ${(e as Error).message}`);
       }
     }
-    return result({ status: "verified", commit: vc.sha, report, ...where });
+    return result({ status: "verified", commit: vc.sha, changedPaths, report, ...where });
   } catch (e) {
     return bad(`verification error: ${(e as Error).message}`);
   }
 }
 
+/**
+ * Run ready tasks across the DAG concurrently (up to `maxConcurrency`, default 2).
+ * Uses `scheduleReady` to atomically claim exclusive leases and dispatches `runTask`
+ * in parallel worktrees. When a worker completes, newly unblocked dependent tasks
+ * are scheduled until no further tasks can run or `stopOnFirstFailure` triggers.
+ */
+export async function runTasks(d: Deps, o: ConcurrentRunOptions): Promise<ConcurrentRunResult> {
+  const { store } = d;
+  const maxConcurrency = o.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
+  const results: RunResult[] = [];
+  const inFlight = new Map<string, Promise<void>>();
+  const activeWorktreePaths = new Map<string, string>(); // worktreePath -> taskId
+  let stopScheduling = false;
+
+  const launchLease = (lease: ScheduledLease): void => {
+    const p = (async () => {
+      try {
+        // Wrap herdr.createWorktree to guard against two concurrent tasks receiving the exact same worktree path
+        const guardedHerdr: HerdrAdapter = Object.create(d.herdr);
+        guardedHerdr.createWorktree = async (wtOpts) => {
+          const wt = await d.herdr.createWorktree(wtOpts);
+          if (wt.path) {
+            const owner = activeWorktreePaths.get(wt.path);
+            if (owner && owner !== lease.taskId) {
+              throw new Error(`cross-worktree collision: path '${wt.path}' is already in use by '${owner}'`);
+            }
+            activeWorktreePaths.set(wt.path, lease.taskId);
+          }
+          return wt;
+        };
+
+        const res = await runTask({ ...d, herdr: guardedHerdr }, lease.taskId, { ...o, lease });
+        results.push(res);
+        if (res.status !== "verified" && o.stopOnFirstFailure) {
+          stopScheduling = true;
+        }
+      } catch (e) {
+        const reason = (e as Error).message;
+        const cur = store.getTask(lease.taskId);
+        if (cur && cur.state !== "failed" && cur.state !== "verified" && cur.state !== "cancelled") {
+          try {
+            store.updateState(lease.taskId, "failed", `error: ${reason}`);
+          } catch { /* ignore if state cannot transition */ }
+        }
+        results.push({
+          status: "failed",
+          taskId: lease.taskId,
+          harness: lease.harness,
+          workerId: lease.workerId,
+          branch: lease.branch,
+          reason,
+        });
+        if (o.stopOnFirstFailure) {
+          stopScheduling = true;
+        }
+      } finally {
+        for (const [wtPath, owner] of activeWorktreePaths.entries()) {
+          if (owner === lease.taskId) activeWorktreePaths.delete(wtPath);
+        }
+        inFlight.delete(lease.taskId);
+      }
+    })();
+    inFlight.set(lease.taskId, p);
+  };
+
+  while (true) {
+    if (!stopScheduling) {
+      const leases = scheduleReady(store, {
+        maxConcurrency,
+        availableHarnesses: o.availableHarnesses,
+        fallbackHarness: o.fallbackHarness,
+        harnessCaps: o.harnessCaps,
+        leaseMs: o.leaseMs,
+        now: o.now,
+        idGen: o.idGen,
+      });
+      for (const lease of leases) {
+        launchLease(lease);
+      }
+    }
+    if (inFlight.size === 0) break;
+    await Promise.race(inFlight.values());
+  }
+
+  const all = store.listTasks();
+  const byId = new Map(all.map((r) => [r.contract.id, r]));
+  const blockedTaskIds = all
+    .filter((r) => r.state === "ready" && unsatisfiedDeps(r.contract, byId).length > 0)
+    .map((r) => r.contract.id);
+
+  let status: ConcurrentRunResult["status"] = "verified";
+  if (results.some((r) => r.status === "needs_human")) {
+    status = "needs_human";
+  } else if (results.some((r) => r.status === "failed") || blockedTaskIds.length > 0) {
+    status = "failed";
+  }
+
+  return { status, results, blockedTaskIds };
+}
+
+export type DagTaskStatus = "ready" | "waiting" | "blocked" | "active" | "verified" | "failed" | "cancelled";
+
+export interface StatusTaskEntry {
+  id: string;
+  title: string;
+  state: string;
+  dag_status: DagTaskStatus;
+  harness: string;
+  worker_id: string | null;
+  branch: string | null;
+  worktree: string | null;
+  workspace: string | null;
+  commit: string | null;
+  attempt: number;
+  depends_on: string[];
+  blockers: string[];
+}
+
 export interface StatusView {
-  tasks: { id: string; title: string; state: string; branch: string | null; worktree: string | null; workspace: string | null; commit: string | null; attempt: number }[];
+  tasks: StatusTaskEntry[];
+  summary: {
+    total: number;
+    verified: number;
+    active: number;
+    ready: number;
+    waiting: number;
+    blocked: number;
+    failed: number;
+  };
+  ready_tasks: string[];
+  blocked_tasks: string[];
+  integration_queue: string[];
   events?: { ts: string; from: string | null; to: string; detail: string | null }[];
   report?: unknown;
 }
 
+function computeDagStatus(r: TaskRecord, byId: ReadonlyMap<string, TaskRecord>): { dagStatus: DagTaskStatus; blockers: string[] } {
+  const blockers = unsatisfiedDeps(r.contract, byId);
+  if (r.state === "verified") return { dagStatus: "verified", blockers };
+  if (r.state === "failed") return { dagStatus: "failed", blockers };
+  if (r.state === "cancelled") return { dagStatus: "cancelled", blockers };
+  if (r.state === "leased" || r.state === "running" || r.state === "reported") {
+    return { dagStatus: "active", blockers };
+  }
+  const hasFailedBlocker = blockers.some((depId) => {
+    const dep = byId.get(depId);
+    return !dep || dep.state === "failed" || dep.state === "cancelled" || dep.state === "blocked";
+  });
+  if (r.state === "blocked" || hasFailedBlocker) {
+    return { dagStatus: "blocked", blockers };
+  }
+  if (blockers.length > 0 || r.state === "proposed") {
+    return { dagStatus: "waiting", blockers };
+  }
+  return { dagStatus: "ready", blockers: [] };
+}
+
 export function statusView(store: Store, taskId?: string): StatusView {
-  const recs: TaskRecord[] = taskId ? [store.getTask(taskId)].filter((r): r is TaskRecord => !!r) : store.listTasks();
+  const all = store.listTasks();
+  const byId = new Map<string, TaskRecord>(all.map((r) => [r.contract.id, r]));
+  const recs: TaskRecord[] = taskId ? [byId.get(taskId)].filter((r): r is TaskRecord => !!r) : all;
   if (taskId && recs.length === 0) throw new Error(`unknown task '${taskId}'`);
-  const view: StatusView = {
-    tasks: recs.map((r) => ({
-      id: r.contract.id, title: r.contract.title, state: r.state, branch: r.branch, worktree: r.worktree_path,
-      workspace: r.workspace_id, commit: r.verified_commit, attempt: r.attempt,
-    })),
+
+  const tasks: StatusTaskEntry[] = recs.map((r) => {
+    const { dagStatus, blockers } = computeDagStatus(r, byId);
+    return {
+      id: r.contract.id,
+      title: r.contract.title,
+      state: r.state,
+      dag_status: dagStatus,
+      harness: r.contract.preferred_harness,
+      worker_id: r.worker_id,
+      branch: r.branch,
+      worktree: r.worktree_path,
+      workspace: r.workspace_id,
+      commit: r.verified_commit,
+      attempt: r.attempt,
+      depends_on: r.contract.depends_on,
+      blockers,
+    };
+  });
+
+  const summary = {
+    total: tasks.length,
+    verified: tasks.filter((t) => t.dag_status === "verified").length,
+    active: tasks.filter((t) => t.dag_status === "active").length,
+    ready: tasks.filter((t) => t.dag_status === "ready").length,
+    waiting: tasks.filter((t) => t.dag_status === "waiting").length,
+    blocked: tasks.filter((t) => t.dag_status === "blocked").length,
+    failed: tasks.filter((t) => t.dag_status === "failed").length,
   };
+
+  const view: StatusView = {
+    tasks,
+    summary,
+    ready_tasks: tasks.filter((t) => t.dag_status === "ready").map((t) => t.id),
+    blocked_tasks: tasks.filter((t) => t.dag_status === "waiting" || t.dag_status === "blocked").map((t) => t.id),
+    integration_queue: tasks.filter((t) => t.dag_status === "verified").map((t) => t.id),
+  };
+
   if (taskId) {
     view.events = store.listEvents(taskId).map((e) => ({ ts: new Date(e.ts).toISOString(), from: e.from_state, to: e.to_state, detail: e.detail }));
     view.report = recs[0]!.report ? JSON.parse(recs[0]!.report) : undefined;
   }
   return view;
+}
+
+/** Human-readable multi-task DAG status table approximating plan.md §12. */
+export function formatStatus(view: StatusView): string {
+  const lines: string[] = [];
+  for (const t of view.tasks) {
+    const badge = t.dag_status === "active" ? `[${t.state}]` : `[${t.dag_status}]`;
+    const detail =
+      t.blockers.length > 0
+        ? `depends on ${t.blockers.join(",")}`
+        : t.branch ?? t.worktree ?? t.state;
+    lines.push(`${badge.padEnd(11)} ${t.id.padEnd(10)} ${t.title.padEnd(24)} ${t.harness.padEnd(11)} ${detail}`);
+  }
+  lines.push(
+    `Integration queue: ${view.integration_queue.length ? view.integration_queue.join(", ") : "empty"}`,
+  );
+  return lines.join("\n");
 }
