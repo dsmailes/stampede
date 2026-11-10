@@ -62,6 +62,16 @@ export interface TaskEvent {
   detail: string | null;
 }
 
+export interface HarnessHealthRecord {
+  harness: string;
+  cooldown_until: number | null;
+  consecutive_rate_limits: number;
+  success_count: number;
+  failure_count: number;
+  last_reason: string | null;
+  updated_at: number;
+}
+
 export const SCHEMA_VERSION = 2;
 
 export interface LeaseInfo {
@@ -125,6 +135,15 @@ CREATE INDEX IF NOT EXISTS task_events_task ON task_events (task_id, id);
 CREATE TABLE IF NOT EXISTS coordinator_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS harness_state (
+  harness TEXT PRIMARY KEY,
+  cooldown_until INTEGER,
+  consecutive_rate_limits INTEGER NOT NULL DEFAULT 0,
+  success_count INTEGER NOT NULL DEFAULT 0,
+  failure_count INTEGER NOT NULL DEFAULT 0,
+  last_reason TEXT,
   updated_at INTEGER NOT NULL
 );
 `;
@@ -258,6 +277,116 @@ export class Store {
         )
         .run(status, Date.now());
       this.logEvent("__coordinator__", prev, status, detail);
+    });
+  }
+
+  getHarnessState(harness: string): HarnessHealthRecord {
+    const row = this.db
+      .prepare("SELECT * FROM harness_state WHERE harness = ?")
+      .get(harness) as Record<string, unknown> | undefined;
+    if (!row) {
+      return {
+        harness,
+        cooldown_until: null,
+        consecutive_rate_limits: 0,
+        success_count: 0,
+        failure_count: 0,
+        last_reason: null,
+        updated_at: 0,
+      };
+    }
+    return {
+      harness: row.harness as string,
+      cooldown_until: (row.cooldown_until as number | null) ?? null,
+      consecutive_rate_limits: (row.consecutive_rate_limits as number) ?? 0,
+      success_count: (row.success_count as number) ?? 0,
+      failure_count: (row.failure_count as number) ?? 0,
+      last_reason: (row.last_reason as string | null) ?? null,
+      updated_at: (row.updated_at as number) ?? 0,
+    };
+  }
+
+  listHarnessStates(): HarnessHealthRecord[] {
+    const rows = this.db.prepare("SELECT * FROM harness_state ORDER BY harness").all() as Record<string, unknown>[];
+    return rows.map((row) => ({
+      harness: row.harness as string,
+      cooldown_until: (row.cooldown_until as number | null) ?? null,
+      consecutive_rate_limits: (row.consecutive_rate_limits as number) ?? 0,
+      success_count: (row.success_count as number) ?? 0,
+      failure_count: (row.failure_count as number) ?? 0,
+      last_reason: (row.last_reason as string | null) ?? null,
+      updated_at: (row.updated_at as number) ?? 0,
+    }));
+  }
+
+  /** Record a provider rate-limit / quota cooldown with exponential backoff tracking. */
+  recordHarnessRateLimit(harness: string, cooldownUntil: number, reason: string): void {
+    this.inTx(() => {
+      const cur = this.getHarnessState(harness);
+      const nextCount = cur.consecutive_rate_limits + 1;
+      const now = Date.now();
+      this.db
+        .prepare(
+          `INSERT INTO harness_state (harness, cooldown_until, consecutive_rate_limits, success_count, failure_count, last_reason, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(harness) DO UPDATE SET
+             cooldown_until = excluded.cooldown_until,
+             consecutive_rate_limits = excluded.consecutive_rate_limits,
+             failure_count = excluded.failure_count,
+             last_reason = excluded.last_reason,
+             updated_at = excluded.updated_at`,
+        )
+        .run(harness, cooldownUntil, nextCount, cur.success_count, cur.failure_count + 1, reason, now);
+      this.logEvent(`__harness:${harness}__`, "available", "rate_limited", `until=${cooldownUntil} (${reason})`);
+    });
+  }
+
+  /** Manual override or post-success reset of a harness cooldown. */
+  clearHarnessCooldown(harness: string, detail = "cooldown cleared"): void {
+    this.inTx(() => {
+      const cur = this.getHarnessState(harness);
+      const now = Date.now();
+      this.db
+        .prepare(
+          `INSERT INTO harness_state (harness, cooldown_until, consecutive_rate_limits, success_count, failure_count, last_reason, updated_at)
+           VALUES (?, NULL, 0, ?, ?, NULL, ?)
+           ON CONFLICT(harness) DO UPDATE SET
+             cooldown_until = NULL,
+             consecutive_rate_limits = 0,
+             last_reason = NULL,
+             updated_at = excluded.updated_at`,
+        )
+        .run(harness, cur.success_count, cur.failure_count, now);
+      this.logEvent(`__harness:${harness}__`, "rate_limited", "available", detail);
+    });
+  }
+
+  /** Record historical task execution outcome for a harness. */
+  recordHarnessOutcome(harness: string, ok: boolean, reason?: string): void {
+    this.inTx(() => {
+      const cur = this.getHarnessState(harness);
+      const now = Date.now();
+      this.db
+        .prepare(
+          `INSERT INTO harness_state (harness, cooldown_until, consecutive_rate_limits, success_count, failure_count, last_reason, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(harness) DO UPDATE SET
+             cooldown_until = excluded.cooldown_until,
+             consecutive_rate_limits = excluded.consecutive_rate_limits,
+             success_count = excluded.success_count,
+             failure_count = excluded.failure_count,
+             last_reason = excluded.last_reason,
+             updated_at = excluded.updated_at`,
+        )
+        .run(
+          harness,
+          ok ? null : cur.cooldown_until,
+          ok ? 0 : cur.consecutive_rate_limits,
+          cur.success_count + (ok ? 1 : 0),
+          cur.failure_count + (ok ? 0 : 1),
+          ok ? null : (reason ?? cur.last_reason),
+          now,
+        );
     });
   }
 

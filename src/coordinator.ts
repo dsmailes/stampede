@@ -6,9 +6,10 @@ import { randomUUID } from "node:crypto";
 import { HerdrError, requireApprovalPolicy, type HerdrAdapter, type TrustPolicy, type StartOutcome } from "./adapters/herdr.js";
 import type { GitAdapter } from "./adapters/git.js";
 import { validate, type TaskContract } from "./storage/contract.js";
-import type { Store, TaskRecord } from "./storage/store.js";
+import type { Store, TaskRecord, HarnessHealthRecord } from "./storage/store.js";
 import { validateDag, topologicalOrder, unsatisfiedDeps } from "./task-graph.js";
 import { scheduleReady, DEFAULT_MAX_CONCURRENCY, type ScheduledLease, type SchedulerOptions } from "./scheduler.js";
+import { detectRateLimitSignal, computeBackoffCooldownMs } from "./adapters/harnesses.js";
 
 export const SHARED_RULES = [
   "You are a worker in an isolated git worktree on your own branch.",
@@ -143,12 +144,17 @@ export interface RunResult {
 export interface ConcurrentRunOptions extends Omit<RunOptions, "lease">, SchedulerOptions {
   /** Stop scheduling further ready tasks after the first worker failure or needs_human. */
   stopOnFirstFailure?: boolean;
+  /** Maximum attempts when requeueing rate-limited tasks onto fallback harnesses (default: 2). */
+  maxAttempts?: number;
+  /** Requeue rate-limited tasks back to 'ready' so they can move to another harness or wait (default: true). */
+  requeueOnRateLimit?: boolean;
 }
 
 export interface ConcurrentRunResult {
-  status: "verified" | "failed" | "needs_human";
+  status: "verified" | "failed" | "needs_human" | "waiting_cooldown";
   results: RunResult[];
   blockedTaskIds: string[];
+  waitingTaskIds?: string[];
 }
 
 export interface Deps {
@@ -232,6 +238,21 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
   const fail = async (reason: string, status: RunStatus = "failed", extra: Record<string, unknown> = {}): Promise<RunResult> => {
     if (startedAgentName && typeof herdr.stopAgent === "function") {
       await herdr.stopAgent(startedAgentName).catch(() => {});
+    }
+    let screenText = typeof extra.screen === "string" ? extra.screen : "";
+    if (!screenText && startedAgentName) {
+      try {
+        screenText = await herdr.readAgent(startedAgentName, { source: "recent", lines: 30 });
+      } catch { /* ignore */ }
+    }
+    const rl = detectRateLimitSignal(`${reason}\n${screenText}`);
+    if (rl) {
+      const curHealth = store.getHarnessState(harness);
+      const backoffMs = computeBackoffCooldownMs(rl.cooldownMs, curHealth.consecutive_rate_limits);
+      store.recordHarnessRateLimit(harness, Date.now() + backoffMs, rl.reason);
+      extra = { ...extra, rate_limited: true, cooldown_ms: backoffMs, rate_limit_reason: rl.reason };
+    } else {
+      store.recordHarnessOutcome(harness, false, reason);
     }
     const report = { outcome: status, reason, base, harness, ...extra };
     store.setReport(taskId, report);
@@ -318,6 +339,7 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
     store.setReport(taskId, report);
     store.setVerifiedCommit(taskId, vc.sha);
     store.updateState(taskId, "verified", `commit=${vc.sha}`);
+    store.recordHarnessOutcome(harness, true);
     if (o.cleanupOnVerified) {
       try {
         await herdr.removeWorktree(wt.workspaceId);
@@ -363,8 +385,16 @@ export async function runTasks(d: Deps, o: ConcurrentRunOptions): Promise<Concur
         };
 
         const res = await runTask({ ...d, herdr: guardedHerdr }, lease.taskId, { ...o, lease });
+        const rateLimited = res.report?.rate_limited === true;
+        if (rateLimited && o.requeueOnRateLimit !== false) {
+          const curRec = store.getTask(lease.taskId);
+          const maxAttempts = o.maxAttempts ?? 2;
+          if (curRec && curRec.state === "failed" && curRec.attempt <= maxAttempts) {
+            store.updateState(lease.taskId, "ready", `rate-limited on '${lease.harness}'; requeued`);
+          }
+        }
         results.push(res);
-        if (res.status !== "verified" && o.stopOnFirstFailure) {
+        if (res.status !== "verified" && !rateLimited && o.stopOnFirstFailure) {
           stopScheduling = true;
         }
       } catch (e) {
@@ -402,7 +432,13 @@ export async function runTasks(d: Deps, o: ConcurrentRunOptions): Promise<Concur
         maxConcurrency,
         availableHarnesses: o.availableHarnesses,
         fallbackHarness: o.fallbackHarness,
+        preferredHarnesses: o.preferredHarnesses,
+        allowAutoFallback: o.allowAutoFallback,
         harnessCaps: o.harnessCaps,
+        reservedCapacity: o.reservedCapacity,
+        installedSkillsByHarness: o.installedSkillsByHarness,
+        harnessCapabilities: o.harnessCapabilities,
+        ignoreCooldowns: o.ignoreCooldowns,
         leaseMs: o.leaseMs,
         now: o.now,
         idGen: o.idGen,
@@ -420,15 +456,27 @@ export async function runTasks(d: Deps, o: ConcurrentRunOptions): Promise<Concur
   const blockedTaskIds = all
     .filter((r) => r.state === "ready" && unsatisfiedDeps(r.contract, byId).length > 0)
     .map((r) => r.contract.id);
+  const waitingTaskIds = all
+    .filter((r) => r.state === "ready" && unsatisfiedDeps(r.contract, byId).length === 0)
+    .map((r) => r.contract.id);
+
+  // Use final state of tasks in store rather than intermediate rate-limit retries
+  const anyTaskFailed = all.some((r) => r.state === "failed");
+  const anyNeedsHuman = results.some((r) => {
+    const cur = byId.get(r.taskId);
+    return cur?.state === "failed" && r.status === "needs_human";
+  });
 
   let status: ConcurrentRunResult["status"] = "verified";
-  if (results.some((r) => r.status === "needs_human")) {
+  if (anyNeedsHuman) {
     status = "needs_human";
-  } else if (results.some((r) => r.status === "failed") || blockedTaskIds.length > 0) {
+  } else if (anyTaskFailed || blockedTaskIds.length > 0) {
     status = "failed";
+  } else if (waitingTaskIds.length > 0) {
+    status = "waiting_cooldown";
   }
 
-  return { status, results, blockedTaskIds };
+  return { status, results, blockedTaskIds, waitingTaskIds };
 }
 
 export { integrateTasks, DEFAULT_INTEGRATION_BRANCH, type IntegrationOptions, type IntegrationRunResult } from "./integration.js";
@@ -466,6 +514,7 @@ export interface StatusTaskEntry {
 
 export interface StatusView {
   coordinator_status?: string;
+  harnesses?: HarnessHealthRecord[];
   tasks: StatusTaskEntry[];
   summary: {
     total: number;
@@ -546,6 +595,7 @@ export function statusView(store: Store, taskId?: string): StatusView {
 
   const view: StatusView = {
     coordinator_status: store.getCoordinatorStatus(),
+    harnesses: store.listHarnessStates(),
     tasks,
     summary,
     ready_tasks: tasks.filter((t) => t.dag_status === "ready").map((t) => t.id),
