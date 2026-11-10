@@ -368,6 +368,8 @@ export function buildLeaderPrompt(opts: { leader: string; workers: string[]; mar
     `   - If a worker is blocked or asking for user input/approval, inform the user immediately of what is requested.`,
     `   - If a worker has a dependency on another worker's deliverable, clearly report that it is paused waiting on that handoff.`,
     `   - If a worker finished, verify its tickets, git commits, or diffs, and report the completion evidence.`,
+    ``,
+    `7. You can coordinate multiple rounds of tasks in this same Leader session. Whenever a round finishes or new work is ready, simply propose the next batch of tasks, get user confirmation, and emit another handoff marker (\`${opts.marker} {...}\`). Stampede will automatically detect the new plan and dispatch the next round of parallel workers.`,
   ].join("\n");
 }
 

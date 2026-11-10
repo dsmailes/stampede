@@ -154,6 +154,8 @@ function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
     `   - If a worker is blocked or asking for user input/approval, report it to the user immediately.`,
     `   - If a worker has a dependency on another worker's deliverable, clearly explain that it is paused waiting on that handoff.`,
     `   - If a worker finished, verify its tickets, git commits, or diffs, and report the completion evidence.`,
+    ``,
+    `6. You can coordinate multiple rounds of tasks in this same Leader session. Whenever a round finishes or new work is ready, simply propose the next batch of tasks, get user confirmation, and emit another handoff marker (\`${marker} {...}\`). Stampede will automatically detect the new plan and dispatch the next round of parallel workers.`,
   ];
   if (userGoal && userGoal.trim()) {
     lines.push(``, `User's initial goal: ${userGoal.trim()}`);
@@ -335,7 +337,10 @@ export default class StampedeMod extends View {
       phase: "planning",
       leaderTabName: `Leader (${leaderAgent.name})`,
       dispatched: false,
+      lastPlanSignature: null,
+      round: 0,
       tasks: [],
+      history: [],
       startedAt: Date.now(),
     };
     setShared(RUN_KEY, activeRun);
@@ -367,28 +372,45 @@ export default class StampedeMod extends View {
 
   pollActiveRun(cx) {
     const activeRun = shared(RUN_KEY);
-    if (!activeRun) return;
+    if (!activeRun || this.dispatching) return;
 
-    if (!activeRun.dispatched && activeRun.phase === "planning" && !this.dispatching) {
-      const space = spaces().find((s) => s.id === activeRun.spaceId) ?? spaces().find((s) => s.active);
-      const leaderTab = space?.tabs?.find((t) => t.name === activeRun.leaderTabName);
-      const leaderPane = leaderTab && panes().find((p) => p.tab === leaderTab.id && p.terminal);
-      const termAddr = leaderPane?.terminal;
-      if (!termAddr) return;
+    const space = spaces().find((s) => s.id === activeRun.spaceId) ?? spaces().find((s) => s.active);
+    const leaderTab = space?.tabs?.find((t) => t.name === activeRun.leaderTabName);
+    const leaderPane = leaderTab && panes().find((p) => p.tab === leaderTab.id && p.terminal);
+    const termAddr = leaderPane?.terminal;
 
+    if (termAddr) {
       cx.spawn(async (cx) => {
         if (this.dispatching) return;
         try {
-          const res = await hc(["read", "--lines", "120", termAddr]);
+          const res = await hc(["read", "--lines", "300", termAddr]);
           if (res.code !== 0 || !res.stdout) return;
           const parsed = extractPlanMarker(res.stdout, activeRun.marker);
           if (!parsed || parsed.approvedByUser !== true || !Array.isArray(parsed.tasks) || parsed.tasks.length === 0) {
             return;
           }
-          await this.dispatchWorkers(activeRun, parsed, cx);
+          const sig = JSON.stringify(
+            parsed.tasks.map((t) => ({
+              id: t.id,
+              request: t.request || t.description || "",
+              scope: t.write_scope,
+              harness: t.preferred_harness || t.harness,
+            })),
+          );
+          const currentTasksSig = JSON.stringify(
+            (activeRun.tasks ?? []).map((t) => ({
+              id: t.id,
+              request: t.request || t.description || "",
+              scope: t.write_scope,
+              harness: t.preferred_harness || t.harness,
+            })),
+          );
+          if (sig === activeRun.lastPlanSignature || (activeRun.dispatched && sig === currentTasksSig)) {
+            return;
+          }
+          await this.dispatchWorkers(activeRun, parsed, sig, cx);
         } catch {}
       });
-      return;
     }
 
     if (activeRun.phase === "running" && activeRun.tasks?.length) {
@@ -396,23 +418,47 @@ export default class StampedeMod extends View {
     }
   }
 
-  async dispatchWorkers(activeRun, plan, cx) {
+  async dispatchWorkers(activeRun, plan, sig, cx) {
     const current = shared(RUN_KEY);
-    if (!current || current.id !== activeRun.id || current.dispatched || this.dispatching) return;
+    if (!current || current.id !== activeRun.id || this.dispatching) return;
+
+    const currentTasksSig = JSON.stringify(
+      (current.tasks ?? []).map((t) => ({
+        id: t.id,
+        request: t.request || t.description || "",
+        scope: t.write_scope,
+        harness: t.preferred_harness || t.harness,
+      })),
+    );
+    if (sig === current.lastPlanSignature || (current.dispatched && sig === currentTasksSig)) {
+      return;
+    }
+
     this.dispatching = true;
 
     const wantsSameCheckout =
       current.isolation === "tabs" ||
       plan.tasks.some((t) => /in this same checkout|do not commit/i.test(String(t.request ?? "")));
 
+    const round = (current.round || 0) + 1;
+    const previousTasks = current.tasks ?? [];
+    const prevIds = new Set(previousTasks.map((t) => t.id));
+
     const updated = {
       ...current,
       dispatched: true,
+      lastPlanSignature: sig,
+      round,
       phase: "running",
       sameCheckout: wantsSameCheckout,
-      title: plan.title || "Stampede Plan",
+      title: plan.title || (round > 1 ? `Stampede Plan (Round ${round})` : "Stampede Plan"),
+      history: [
+        ...(current.history ?? []),
+        ...(previousTasks.length ? [{ round: current.round || 1, title: current.title, tasks: previousTasks }] : []),
+      ],
       tasks: plan.tasks.map((t, idx) => {
-        const id = (t.id || `task-${idx + 1}`).replace(/[^A-Za-z0-9._-]+/g, "-");
+        const rawId = (t.id || `task-${idx + 1}`).replace(/[^A-Za-z0-9._-]+/g, "-");
+        const id = round > 1 && prevIds.has(rawId) ? `${rawId}-r${round}` : rawId;
         const harness = t.preferred_harness || t.harness || current.workers[idx % current.workers.length] || current.leader;
         return {
           id,
@@ -469,7 +515,7 @@ export default class StampedeMod extends View {
       }
 
       notify({
-        title: `Stampede Dispatched (${updated.tasks.length} workers)`,
+        title: round > 1 ? `Stampede Dispatched (Round ${round}: ${updated.tasks.length} workers)` : `Stampede Dispatched (${updated.tasks.length} workers)`,
         body: wantsSameCheckout
           ? `Launched ${updated.tasks.length} parallel worker tabs in ${updated.repoName}.`
           : `Launched ${updated.tasks.length} isolated worktree spaces in parallel.`,
