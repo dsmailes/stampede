@@ -360,6 +360,14 @@ export function buildLeaderPrompt(opts: { leader: string; workers: string[]; mar
     `4. Ask the user to confirm or adjust the plan. Do NOT emit the final marker until the user explicitly approves the plan.`,
     `5. Once the user approves, output the handoff marker at the very end of your message on a single line with valid JSON:`,
     `${opts.marker} {"title":"Short summary","approvedByUser":true,"tasks":[{"id":"task-1","title":"Task 1","request":"Detailed instructions for worker 1","write_scope":["src/foo/**"],"depends_on":[],"preferred_harness":"${opts.workers[0] ?? opts.leader}"}]}`,
+    ``,
+    `6. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
+    `   - Stampede will automatically launch worker terminals named "<task-id> (<harness>)".`,
+    `   - Run \`hc ls\` to identify their terminal IDs, then start a background watcher for each with \`hc wait <t>\`.`,
+    `   - When a worker stops working, inspect its progress with \`hc read --lines 60 <t>\`.`,
+    `   - If a worker is blocked or asking for user input/approval, inform the user immediately of what is requested.`,
+    `   - If a worker has a dependency on another worker's deliverable, clearly report that it is paused waiting on that handoff.`,
+    `   - If a worker finished, verify its tickets, git commits, or diffs, and report the completion evidence.`,
   ].join("\n");
 }
 

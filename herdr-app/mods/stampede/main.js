@@ -146,6 +146,14 @@ function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
     `3. Ask the user to confirm or adjust the plan. Do NOT emit the handoff marker until the user explicitly approves.`,
     `4. Once the user approves, output the handoff marker on a single line at the very end of your reply:`,
     `${marker} {"title":"Short summary","approvedByUser":true,"tasks":[{"id":"task-1","title":"Task 1","request":"Detailed instructions for worker 1","write_scope":["src/foo/**"],"preferred_harness":"${workerKeys[0] ?? leaderKey}"}]}`,
+    ``,
+    `5. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
+    `   - Stampede will automatically launch worker terminals named "<task-id> (<harness>)".`,
+    `   - Run \`hc ls\` to identify their terminal IDs, then start a background watcher for each with \`hc wait <t>\`.`,
+    `   - When a worker stops working, inspect its progress with \`hc read --lines 60 <t>\`.`,
+    `   - If a worker is blocked or asking for user input/approval, report it to the user immediately.`,
+    `   - If a worker has a dependency on another worker's deliverable, clearly explain that it is paused waiting on that handoff.`,
+    `   - If a worker finished, verify its tickets, git commits, or diffs, and report the completion evidence.`,
   ];
   if (userGoal && userGoal.trim()) {
     lines.push(``, `User's initial goal: ${userGoal.trim()}`);
@@ -358,26 +366,33 @@ export default class StampedeMod extends View {
 
   pollActiveRun(cx) {
     const activeRun = shared(RUN_KEY);
-    if (!activeRun || activeRun.dispatched || activeRun.phase !== "planning" || this.dispatching) return;
+    if (!activeRun) return;
 
-    const space = spaces().find((s) => s.id === activeRun.spaceId) ?? spaces().find((s) => s.active);
-    const leaderTab = space?.tabs?.find((t) => t.name === activeRun.leaderTabName);
-    const leaderPane = leaderTab && panes().find((p) => p.tab === leaderTab.id && p.terminal);
-    const termAddr = leaderPane?.terminal;
-    if (!termAddr) return;
+    if (!activeRun.dispatched && activeRun.phase === "planning" && !this.dispatching) {
+      const space = spaces().find((s) => s.id === activeRun.spaceId) ?? spaces().find((s) => s.active);
+      const leaderTab = space?.tabs?.find((t) => t.name === activeRun.leaderTabName);
+      const leaderPane = leaderTab && panes().find((p) => p.tab === leaderTab.id && p.terminal);
+      const termAddr = leaderPane?.terminal;
+      if (!termAddr) return;
 
-    cx.spawn(async (cx) => {
-      if (this.dispatching) return;
-      try {
-        const res = await hc(["read", "--lines", "120", termAddr]);
-        if (res.code !== 0 || !res.stdout) return;
-        const parsed = extractPlanMarker(res.stdout, activeRun.marker);
-        if (!parsed || parsed.approvedByUser !== true || !Array.isArray(parsed.tasks) || parsed.tasks.length === 0) {
-          return;
-        }
-        await this.dispatchWorkers(activeRun, parsed, cx);
-      } catch {}
-    });
+      cx.spawn(async (cx) => {
+        if (this.dispatching) return;
+        try {
+          const res = await hc(["read", "--lines", "120", termAddr]);
+          if (res.code !== 0 || !res.stdout) return;
+          const parsed = extractPlanMarker(res.stdout, activeRun.marker);
+          if (!parsed || parsed.approvedByUser !== true || !Array.isArray(parsed.tasks) || parsed.tasks.length === 0) {
+            return;
+          }
+          await this.dispatchWorkers(activeRun, parsed, cx);
+        } catch {}
+      });
+      return;
+    }
+
+    if (activeRun.phase === "running" && activeRun.tasks?.length) {
+      cx.notify();
+    }
   }
 
   async dispatchWorkers(activeRun, plan, cx) {
