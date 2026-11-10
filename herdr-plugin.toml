@@ -12,6 +12,24 @@ command = ["npm", "ci"]
 command = ["npm", "run", "build"]
 
 [[actions]]
+id = "open-stampede"
+title = "Start Stampede"
+contexts = ["workspace"]
+command = ["node", "dist/cli.js", "open-stampede"]
+
+[[actions]]
+id = "login"
+title = "Stampede: Sign In to Harnesses"
+contexts = ["workspace"]
+command = ["node", "dist/cli.js", "login"]
+
+[[panes]]
+id = "stampede-console"
+title = "Stampede"
+placement = "tab"
+command = ["node", "dist/cli.js", "console"]
+
+[[actions]]
 id = "init"
 title = "Stampede: Initialize Project"
 contexts = ["workspace"]

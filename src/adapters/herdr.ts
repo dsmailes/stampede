@@ -58,6 +58,11 @@ export interface WorktreeInfo {
   branch: string | undefined;
   raw: unknown;
 }
+export interface TabInfo {
+  tabId: string;
+  rootPaneId: string;
+  raw: unknown;
+}
 export interface AgentInfo {
   name: string;
   /** Absent when integration hooks are stale — never assume present. */
@@ -152,6 +157,14 @@ export function parseWorktreeCreate(stdout: string): WorktreeInfo {
   const path = str(dig(j, "result", "worktree", "path")) ?? str(dig(j, "result", "root_pane", "cwd"));
   const branch = str(dig(j, "result", "worktree", "branch"));
   return { workspaceId, rootPaneId, path, branch, raw: j };
+}
+
+export function parseTabCreate(stdout: string): TabInfo {
+  const j = parseJson(stdout);
+  const tabId = str(dig(j, "result", "tab", "tab_id")) ?? str(dig(j, "result", "tab_id"));
+  const rootPaneId = str(dig(j, "result", "root_pane", "pane_id")) ?? str(dig(j, "result", "pane_id"));
+  if (!tabId || !rootPaneId) throw new Error("tab create: missing tab_id/root_pane.pane_id in output");
+  return { tabId, rootPaneId, raw: j };
 }
 
 export function parsePromptResult(stdout: string): PromptResult {
@@ -263,12 +276,58 @@ export class HerdrAdapter {
     await this.exec(["workspace", "close", workspaceId]);
   }
 
+  async createTab(o: { workspaceId: string; cwd: string; label?: string; focus?: boolean }): Promise<TabInfo> {
+    const argv = ["tab", "create", "--workspace", o.workspaceId, "--cwd", o.cwd];
+    if (o.label) argv.push("--label", o.label);
+    if (o.focus !== false) argv.push("--focus");
+    return parseTabCreate((await this.exec(argv)).stdout);
+  }
+
+  async closeTab(tabId: string): Promise<void> {
+    await this.exec(["tab", "close", tabId]);
+  }
+
+  async installIntegration(kind: string): Promise<void> {
+    await this.exec(["integration", "install", kind]);
+  }
+
+  async openPluginPane(o: {
+    pluginId?: string;
+    entrypoint: string;
+    placement?: string;
+    cwd?: string;
+    focus?: boolean;
+  }): Promise<void> {
+    const argv = [
+      "plugin",
+      "pane",
+      "open",
+      "--plugin",
+      o.pluginId ?? "community.stampede",
+      "--entrypoint",
+      o.entrypoint,
+      "--placement",
+      o.placement ?? "tab",
+    ];
+    if (o.cwd) argv.push("--cwd", o.cwd);
+    if (o.focus !== false) argv.push("--focus");
+    await this.exec(argv);
+  }
+
+  async notify(title: string, body: string, sound: string = "request"): Promise<void> {
+    try {
+      await this.exec(["notification", "show", title, "--body", body, "--sound", sound]);
+    } catch {
+      // Non-fatal if notifications are unavailable.
+    }
+  }
+
   async getAgent(name: string): Promise<AgentInfo> {
     const j = parseJson((await this.exec(["agent", "get", name])).stdout);
     return { name, status: asStatus(dig(j, "result", "agent", "agent_status") ?? dig(j, "result", "agent_status")), raw: j };
   }
 
-  async readAgent(name: string, o: { lines?: number; source?: "visible" | "recent" } = {}): Promise<string> {
+  async readAgent(name: string, o: { lines?: number; source?: "visible" | "recent" | "recent-unwrapped" } = {}): Promise<string> {
     const argv = ["agent", "read", name, "--source", o.source ?? "visible", "--lines", String(o.lines ?? 60), "--format", "text"];
     return (await this.exec(argv)).stdout;
   }

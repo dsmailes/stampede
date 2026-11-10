@@ -27,6 +27,7 @@ import {
   formatStatus,
   type PlanInput,
 } from "./coordinator.js";
+import { runStampedeConsole } from "./console.js";
 
 export const VERSION = "0.6.0";
 
@@ -91,6 +92,40 @@ async function main(): Promise<number> {
   const log = (o: unknown) => console.log(JSON.stringify(o, null, 2));
 
   switch (action) {
+    case "open-stampede":
+    case "start": {
+      if (process.env.HERDR_PLUGIN_ACTION_ID === "open-stampede" || opts.pane === true) {
+        const herdr = new HerdrAdapter();
+        await herdr.openPluginPane({
+          pluginId: "community.stampede",
+          entrypoint: "stampede-console",
+          placement: "tab",
+          cwd: repo,
+          focus: true,
+        });
+        log({ status: "opened", pane: "stampede-console" });
+        return 0;
+      }
+      return await runStampedeConsole({
+        repo,
+        workspaceId: str(opts.workspace),
+        initialRequest: str(opts.request),
+      });
+    }
+    case "console": {
+      return await runStampedeConsole({
+        repo,
+        workspaceId: str(opts.workspace),
+        initialRequest: str(opts.request),
+      });
+    }
+    case "login": {
+      return await runStampedeConsole({
+        repo,
+        workspaceId: str(opts.workspace),
+        loginOnly: true,
+      });
+    }
     case "init": {
       const res = await initProject({ repo, apply: opts.apply === true });
       log(res);
