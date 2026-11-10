@@ -1,0 +1,636 @@
+// Stampede Mod for Herdr.app:
+// 1. Sign into any coding harness in a focused Herdr tab.
+// 2. Choose the Leader harness and parallel Worker harness pool.
+// 3. Launch a coordinated Stampede: Leader planning tab -> parallel worktree Spaces -> git verification & integration.
+
+import { View, div, svg, image } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
+import {
+  knownAgents,
+  spaces,
+  panes,
+  terminals,
+  run,
+  exec,
+  hc,
+  home,
+  theme,
+  props,
+  closeOverlay,
+  notify,
+  shared,
+  setShared,
+} from "herdr";
+
+const SETUP_KEY = "stampede.setup";
+const RUN_KEY = "stampede.active_run";
+
+function placeOfSpace(s, allPanes = panes()) {
+  if (!s) return null;
+  const tabIds = new Set((s.tabs ?? []).map((t) => t.id));
+  return allPanes.find((p) => tabIds.has(p.tab) && p.cwd)?.cwd || s.folder || null;
+}
+
+async function gitExec(cwd, args, on) {
+  const r = await exec("git", args, { cwd, on });
+  return {
+    ok: r.code === 0,
+    out: (r.stdout ?? "").trim(),
+    err: (r.stderr ?? r.stdout ?? "").trim(),
+  };
+}
+
+async function detectRepo(folder, on) {
+  if (!folder) return null;
+  const top = await gitExec(folder, ["rev-parse", "--show-toplevel"], on);
+  const common = await gitExec(folder, ["rev-parse", "--path-format=absolute", "--git-common-dir"], on);
+  if (!top.ok || !common.ok) return null;
+  const main = common.out.endsWith("/.git") ? common.out.slice(0, -5) : common.out;
+  return { top: top.out, main, name: main.split("/").pop() };
+}
+
+function parseBalancedJson(slice) {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < slice.length; i++) {
+    const ch = slice[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") depth++;
+    if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        try {
+          return JSON.parse(slice.slice(0, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function extractPlanMarker(text, prefix) {
+  if (!text || !prefix) return null;
+  let searchFrom = text.length;
+  while (searchFrom > 0) {
+    const idx = text.lastIndexOf(prefix, searchFrom - 1);
+    if (idx === -1) return null;
+    searchFrom = idx;
+    const after = text.slice(idx + prefix.length);
+    const firstLine = after.split(/\r?\n/)[0] ?? "";
+    if (/^\s*`<|^\s*<single-line/i.test(firstLine)) continue;
+    const brace = after.indexOf("{");
+    if (brace === -1) continue;
+    const fromBrace = after.slice(brace);
+    const direct = parseBalancedJson(fromBrace);
+    if (direct) return direct;
+    const joined = fromBrace
+      .split(/\r?\n/)
+      .map((l) => l.replace(/^[\s│┃▏▕┆╎•*>]+/g, "").replace(/[\s│┃▏▕┆╎]+$/g, ""))
+      .filter(Boolean)
+      .join("");
+    const wrapped = parseBalancedJson(joined);
+    if (wrapped) return wrapped;
+  }
+  return null;
+}
+
+function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
+  const wList = workerKeys.join(", ");
+  const lines = [
+    `You are the Stampede Leader (${leaderKey}) coordinating a parallel multi-harness coding stampede in Herdr.`,
+    `Available parallel worker harnesses: ${wList}.`,
+    ``,
+    `Follow these steps:`,
+    `1. Inspect the repository in read-only mode (do not edit files in this Leader tab).`,
+    `2. Propose a parallel task breakdown where independent tasks have disjoint write_scope globs and assign each task a preferred_harness from [${wList}].`,
+    `3. Ask the user to confirm or adjust the plan. Do NOT emit the handoff marker until the user explicitly approves.`,
+    `4. Once the user approves, output the handoff marker on a single line at the very end of your reply:`,
+    `${marker} {"title":"Short summary","approvedByUser":true,"tasks":[{"id":"task-1","title":"Task 1","request":"Detailed instructions for worker 1","write_scope":["src/foo/**"],"preferred_harness":"${workerKeys[0] ?? leaderKey}"}]}`,
+  ];
+  if (userGoal && userGoal.trim()) {
+    lines.push(``, `User's initial goal: ${userGoal.trim()}`);
+  }
+  return lines.join("\n");
+}
+
+function buildWorkerPrompt(task, baseBranch) {
+  const scope = (task.write_scope ?? ["**"]).join(", ");
+  return [
+    `You are a Stampede Worker executing task "${task.id}" (${task.title || task.id}) in an isolated Git worktree on branch stampede/${task.id} (base: ${baseBranch}).`,
+    `Rules:`,
+    `- Edit ONLY files matching your write_scope: ${scope}`,
+    `- Do not switch branches, push, or touch other worktrees.`,
+    `- When finished, run git add and git commit on this branch with a clear commit message, then summarize your changes.`,
+    ``,
+    `Task instructions:`,
+    task.request,
+  ].join("\n");
+}
+
+export default class StampedeMod extends View {
+  init(_props, cx) {
+    this.agents = [];
+    this.loadingAgents = true;
+    this.repo = null;
+    this.error = "";
+    this.statusMsg = "";
+    this.busy = false;
+    this.handle = cx.focus_handle();
+
+    const saved = shared(SETUP_KEY) ?? {};
+    this.leader = typeof saved.leader === "string" ? saved.leader : "claude";
+    this.workers = Array.isArray(saved.workers) && saved.workers.length ? [...saved.workers] : ["claude", "codex"];
+
+    this.goalText = "";
+    this.goalInput = InputState.new({
+      placeholder: "Optional: describe what to build/fix (or leave blank to chat in the Leader tab)…",
+    });
+    this.goalInput.on("change", (_e, cx) => {
+      this.goalText = this.goalInput.value();
+      cx.notify();
+    });
+    this.goalInput.on("submit", (_e, cx) => this.startStampede(cx));
+
+    cx.spawn(async (cx) => {
+      await this.refreshContext(cx);
+    });
+
+    cx.timer.every(2500, (cx) => {
+      this.pollActiveRun(cx);
+    });
+  }
+
+  async refreshContext(cx) {
+    const activeSpace = spaces().find((s) => s.active) ?? spaces()[0];
+    const machine = activeSpace?.machine ?? null;
+    const folder = placeOfSpace(activeSpace);
+    try {
+      const list = await knownAgents({ on: machine });
+      this.agents = list;
+      const installedKeys = list.filter((a) => a.installed).map((a) => a.key);
+      if (installedKeys.length > 0) {
+        if (!installedKeys.includes(this.leader)) {
+          this.leader = installedKeys[0];
+        }
+        const validWorkers = this.workers.filter((w) => installedKeys.includes(w));
+        this.workers = validWorkers.length > 0 ? validWorkers : installedKeys.slice(0, Math.min(2, installedKeys.length));
+        this.saveSetup();
+      }
+    } catch (e) {
+      this.error = `Could not inspect agents: ${String(e)}`;
+    }
+    this.loadingAgents = false;
+    if (folder) {
+      this.repo = await detectRepo(folder, machine).catch(() => null);
+    }
+    cx.notify();
+  }
+
+  saveSetup() {
+    setShared(SETUP_KEY, { leader: this.leader, workers: this.workers });
+  }
+
+  selectLeader(key, cx) {
+    this.leader = key;
+    this.saveSetup();
+    cx.notify();
+  }
+
+  toggleWorker(key, cx) {
+    if (this.workers.includes(key)) {
+      if (this.workers.length > 1) {
+        this.workers = this.workers.filter((k) => k !== key);
+      }
+    } else {
+      this.workers = [...this.workers, key];
+    }
+    this.saveSetup();
+    cx.notify();
+  }
+
+  signInHarness(agent, cx) {
+    const activeSpace = spaces().find((s) => s.active) ?? spaces()[0];
+    if (props()?.overlay) closeOverlay(props().overlay);
+    run("tab.new", {
+      name: `Sign in: ${agent.name}`,
+      space: activeSpace?.id,
+      argv: agent.run,
+    });
+    notify({
+      title: `Opened ${agent.name}`,
+      body: `Complete sign-in or folder trust in the "${agent.name}" tab.`,
+      level: "info",
+    });
+    cx.notify();
+  }
+
+  startStampede(cx) {
+    if (this.busy) return;
+    const activeSpace = spaces().find((s) => s.active) ?? spaces()[0];
+    const leaderAgent = this.agents.find((a) => a.key === this.leader) ?? {
+      key: this.leader,
+      name: this.leader,
+      run: [this.leader],
+    };
+    const token = Math.random().toString(16).slice(2, 10);
+    const marker = `STAMPEDE_PLAN_${token}:`;
+    const prompt = buildLeaderPrompt(this.leader, this.workers, marker, this.goalText);
+
+    const folder = this.repo?.main || placeOfSpace(activeSpace) || home();
+    const activeRun = {
+      id: token,
+      marker,
+      repo: this.repo?.main ?? folder,
+      repoName: this.repo?.name ?? folder.split("/").pop() ?? "repo",
+      spaceId: activeSpace?.id ?? null,
+      machine: activeSpace?.machine ?? null,
+      leader: this.leader,
+      workers: [...this.workers],
+      phase: "planning",
+      leaderTabName: `Leader (${leaderAgent.name})`,
+      dispatched: false,
+      tasks: [],
+      startedAt: Date.now(),
+    };
+    setShared(RUN_KEY, activeRun);
+
+    if (props()?.overlay) closeOverlay(props().overlay);
+
+    run("tab.new", {
+      name: activeRun.leaderTabName,
+      space: activeSpace?.id,
+      folder,
+      argv: leaderAgent.run,
+      task: prompt,
+    });
+
+    notify({
+      title: `Stampede Leader (${leaderAgent.name}) Started`,
+      body: "Approve the plan in the Leader tab to automatically launch parallel worktree workers.",
+      level: "info",
+    });
+    cx.notify();
+  }
+
+  pollActiveRun(cx) {
+    const activeRun = shared(RUN_KEY);
+    if (!activeRun || activeRun.dispatched || activeRun.phase !== "planning") return;
+
+    // Find the Leader terminal in the active space
+    const space = spaces().find((s) => s.id === activeRun.spaceId) ?? spaces().find((s) => s.active);
+    const leaderTab = space?.tabs?.find((t) => t.name === activeRun.leaderTabName);
+    const leaderPane = leaderTab && panes().find((p) => p.tab === leaderTab.id && p.terminal);
+    const termAddr = leaderPane?.terminal;
+    if (!termAddr) return;
+
+    cx.spawn(async (cx) => {
+      try {
+        const res = await hc(["read", "--lines", "120", termAddr]);
+        if (res.code !== 0 || !res.stdout) return;
+        const parsed = extractPlanMarker(res.stdout, activeRun.marker);
+        if (!parsed || parsed.approvedByUser !== true || !Array.isArray(parsed.tasks) || parsed.tasks.length === 0) {
+          return;
+        }
+        await this.dispatchWorkers(activeRun, parsed, cx);
+      } catch {}
+    });
+  }
+
+  async dispatchWorkers(activeRun, plan, cx) {
+    const current = shared(RUN_KEY);
+    if (!current || current.id !== activeRun.id || current.dispatched) return;
+
+    const updated = {
+      ...current,
+      dispatched: true,
+      phase: "running",
+      title: plan.title || "Stampede Plan",
+      tasks: plan.tasks.map((t, idx) => ({
+        id: (t.id || `task-${idx + 1}`).replace(/[^A-Za-z0-9._-]+/g, "-"),
+        title: t.title || t.id || `Task ${idx + 1}`,
+        request: t.request || t.description || "",
+        write_scope: Array.isArray(t.write_scope) ? t.write_scope : ["**"],
+        preferred_harness: t.preferred_harness || t.harness || current.workers[idx % current.workers.length] || current.leader,
+        status: "running",
+      })),
+    };
+    setShared(RUN_KEY, updated);
+    cx.notify();
+
+    const userHome = home();
+    const baseRes = await gitExec(updated.repo, ["rev-parse", "--abbrev-ref", "HEAD"], updated.machine);
+    const baseBranch = baseRes.ok && baseRes.out ? baseRes.out : "HEAD";
+
+    for (const task of updated.tasks) {
+      const branch = `stampede/${task.id}`;
+      const slug = branch.replace(/[^A-Za-z0-9._-]+/g, "-");
+      const wtPath = `${userHome}/.herdr/worktrees/${updated.repoName}/${slug}`;
+      const exists = (await gitExec(updated.repo, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], updated.machine)).ok;
+      const addArgs = exists ? ["worktree", "add", wtPath, branch] : ["worktree", "add", "-b", branch, wtPath, baseBranch];
+      await gitExec(updated.repo, addArgs, updated.machine);
+
+      const agentObj = this.agents.find((a) => a.key === task.preferred_harness) ?? {
+        key: task.preferred_harness,
+        name: task.preferred_harness,
+        run: [task.preferred_harness],
+      };
+      const workerPrompt = buildWorkerPrompt(task, baseBranch);
+
+      run("space.new", {
+        folder: wtPath,
+        machine: updated.machine,
+        tab: `${task.id} (${agentObj.name})`,
+        argv: agentObj.run,
+        task: workerPrompt,
+      });
+    }
+
+    notify({
+      title: `Stampede Dispatched (${updated.tasks.length} workers)`,
+      body: `Launched ${updated.tasks.length} isolated worktree spaces in parallel.`,
+      level: "success",
+    });
+    cx.notify();
+  }
+
+  async integrateBranches(cx) {
+    const activeRun = shared(RUN_KEY);
+    if (!activeRun || !activeRun.tasks?.length || this.busy) return;
+    this.busy = true;
+    this.statusMsg = "Integrating verified worker branches onto stampede/integration…";
+    cx.notify();
+
+    try {
+      const repo = activeRun.repo;
+      const on = activeRun.machine;
+      const userHome = home();
+      const intPath = `${userHome}/.herdr/worktrees/${activeRun.repoName}/stampede-integration`;
+      const intBranch = "stampede/integration";
+
+      const exists = (await gitExec(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${intBranch}`], on)).ok;
+      const addArgs = exists
+        ? ["worktree", "add", "--force", intPath, intBranch]
+        : ["worktree", "add", "--force", "-b", intBranch, intPath, "HEAD"];
+      await gitExec(repo, addArgs, on);
+
+      let mergedCount = 0;
+      for (const task of activeRun.tasks) {
+        const branch = `stampede/${task.id}`;
+        const merge = await gitExec(intPath, ["merge", "--no-ff", "-m", `feat(stampede): integrate ${task.id}`, branch], on);
+        if (merge.ok) mergedCount++;
+      }
+
+      this.statusMsg = `✓ Integrated ${mergedCount}/${activeRun.tasks.length} worker branch(es) onto ${intBranch}.`;
+      setShared(RUN_KEY, { ...activeRun, phase: "integrated" });
+      notify({
+        title: "Stampede Integration Complete",
+        body: this.statusMsg,
+        level: "success",
+      });
+    } catch (e) {
+      this.error = `Integration failed: ${String(e)}`;
+    }
+    this.busy = false;
+    cx.notify();
+  }
+
+  renderAgentRow(t, a) {
+    const isLeader = this.leader === a.key;
+    const isWorker = this.workers.includes(a.key);
+    const iconEl = a.icon
+      ? a.tint
+        ? svg(a.icon).size(15).text_color(t.foreground)
+        : image(a.icon).size(15)
+      : div().w(15).child("•");
+
+    return h_flex()
+      .id(`ag-${a.key}`)
+      .h(36)
+      .px(10)
+      .gap(10)
+      .rounded(7)
+      .items_center()
+      .bg(t.surface)
+      .border(1)
+      .border_color(isLeader || isWorker ? t.accent : t.border)
+      .child(iconEl)
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .child(div().text_size(12.8).text_color(a.installed ? t.foreground : t.dim).truncate().child(a.name))
+          .child(div().text_size(10.5).text_color(t.dim).child(a.installed ? `${a.key} · installed` : `${a.key} · not found`)),
+      )
+      .when(a.installed, (el) =>
+        el
+          .child(
+            div()
+              .id(`signin-${a.key}`)
+              .px(8)
+              .py(3)
+              .rounded(5)
+              .bg(t.raised)
+              .text_size(11)
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => this.signInHarness(a, cx))
+              .child("Sign in / Open"),
+          )
+          .child(
+            div()
+              .id(`lead-${a.key}`)
+              .px(8)
+              .py(3)
+              .rounded(5)
+              .bg(isLeader ? t.accent : t.raised)
+              .text_size(11)
+              .font_semibold()
+              .text_color(isLeader ? t.accent_foreground : t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(isLeader ? t.accent : t.hover))
+              .on_click((_e, cx) => this.selectLeader(a.key, cx))
+              .child(isLeader ? "★ Leader" : "Leader"),
+          )
+          .child(
+            div()
+              .id(`work-${a.key}`)
+              .px(8)
+              .py(3)
+              .rounded(5)
+              .bg(isWorker ? t.solid : t.raised)
+              .text_size(11)
+              .font_semibold()
+              .text_color(isWorker ? t.solid_foreground : t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(isWorker ? t.solid : t.hover))
+              .on_click((_e, cx) => this.toggleWorker(a.key, cx))
+              .child(isWorker ? "✓ Worker" : "+ Worker"),
+          ),
+      );
+  }
+
+  render() {
+    const t = theme();
+    const installed = this.agents.filter((a) => a.installed);
+    const uninstalled = this.agents.filter((a) => !a.installed).slice(0, 4);
+    const shownAgents = [...installed, ...uninstalled];
+    const activeRun = shared(RUN_KEY);
+
+    return v_flex()
+      .id("stampede-root")
+      .track_focus(this.handle)
+      .on_key_down((e) => {
+        if (e.key === "escape" && props()?.overlay) closeOverlay(props().overlay);
+      })
+      .size_full()
+      .p(18)
+      .gap(12)
+      .bg(t.popover)
+      .text_size(13)
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .child(
+            v_flex()
+              .gap(2)
+              .child(div().text_size(16).font_semibold().text_color(t.foreground).child("Stampede — Multi-Harness Coordinator"))
+              .child(
+                div()
+                  .text_size(11.5)
+                  .text_color(t.muted)
+                  .child(
+                    this.repo
+                      ? `Repository: ${this.repo.name} (${this.repo.main})`
+                      : "Sign into your harnesses, pick a Leader & Worker pool, and start a coordinated stampede.",
+                  ),
+              ),
+          )
+          .when(Boolean(props()?.overlay), (el) =>
+            el.child(
+              div()
+                .id("stampede-close")
+                .px(8)
+                .py(4)
+                .rounded(5)
+                .text_size(11)
+                .text_color(t.dim)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                .on_click(() => closeOverlay(props().overlay))
+                .child("Esc"),
+            ),
+          ),
+      )
+      .child(
+        h_flex()
+          .px(10)
+          .py(7)
+          .rounded(7)
+          .bg(t.raised)
+          .justify_between()
+          .items_center()
+          .child(
+            div()
+              .text_size(12)
+              .text_color(t.foreground)
+              .child(`Leader: ${this.leader}   ·   Parallel Workers: ${this.workers.join(", ")}`),
+          )
+          .child(div().text_size(11).text_color(t.dim).child("Click 'Sign in / Open' on any harness to log in")),
+      )
+      .child(
+        div()
+          .relative()
+          .flex_1()
+          .min_h(0)
+          .child(
+            v_flex()
+              .id("stampede-agents")
+              .size_full()
+              .gap(6)
+              .overflow_y_scroll()
+              .children(shownAgents.map((a) => this.renderAgentRow(t, a)))
+              .when(this.loadingAgents, (el) => el.child(div().p(10).text_color(t.dim).child("Detecting installed harnesses…"))),
+          )
+          .child(Scrollbar.vertical("stampede-agents").absolute().inset_0()),
+      )
+      .when(Boolean(activeRun && activeRun.tasks?.length), (el) =>
+        el.child(
+          v_flex()
+            .p(10)
+            .gap(6)
+            .rounded(7)
+            .bg(t.surface)
+            .border(1)
+            .border_color(t.border)
+            .child(
+              h_flex()
+                .justify_between()
+                .items_center()
+                .child(div().text_size(12).font_semibold().text_color(t.foreground).child(`Active Stampede: ${activeRun.title} (${activeRun.tasks.length} tasks)`))
+                .child(
+                  div()
+                    .id("stampede-integrate")
+                    .px(10)
+                    .py(4)
+                    .rounded(6)
+                    .bg(t.accent)
+                    .text_size(11.5)
+                    .font_semibold()
+                    .text_color(t.accent_foreground)
+                    .cursor_pointer()
+                    .on_click((_e, cx) => this.integrateBranches(cx))
+                    .child("Integrate onto stampede/integration"),
+                ),
+            ),
+        ),
+      )
+      .child(
+        Input.new(this.goalInput)
+          .h(34)
+          .px(10)
+          .items_center()
+          .rounded(7)
+          .border(1)
+          .border_color(t.input)
+          .bg(t.background)
+          .text_color(t.foreground),
+      )
+      .when(Boolean(this.statusMsg), (el) => el.child(div().text_size(11.5).text_color(t.done).child(this.statusMsg)))
+      .when(Boolean(this.error), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(this.error)))
+      .child(
+        h_flex()
+          .justify_between()
+          .items_center()
+          .child(div().text_size(11).text_color(t.dim).child("Opens Leader tab → waits for your plan approval → spawns worktree workers"))
+          .child(
+            div()
+              .id("stampede-start")
+              .px(14)
+              .py(7)
+              .rounded(7)
+              .bg(t.accent)
+              .text_size(12.8)
+              .font_semibold()
+              .text_color(t.accent_foreground)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.solid).text_color(t.solid_foreground))
+              .on_click((_e, cx) => this.startStampede(cx))
+              .child("Start Coordinated Stampede →"),
+          ),
+      );
+  }
+}

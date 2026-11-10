@@ -1,0 +1,9 @@
+{
+  "place": "none",
+  "title": "Stampede",
+  "overlay": {
+    "kind": "dialog",
+    "width": 660,
+    "height": 580
+  }
+}
