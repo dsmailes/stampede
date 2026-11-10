@@ -134,6 +134,23 @@ function extractPlanMarker(text, prefix) {
   return null;
 }
 
+function canonicalPlanId(plan) {
+  if (typeof plan?.planId === "string" && plan.planId.trim()) {
+    return plan.planId.trim();
+  }
+  const parts = (plan?.tasks || []).map((t) => {
+    const id = (t.id || "").trim();
+    const scope = (t.write_scope || []).slice().sort().join(",");
+    const req = (t.request || t.description || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+    const harness = (t.preferred_harness || t.harness || "").trim();
+    return `${id}:${scope}:${harness}:${req}`;
+  });
+  return parts.join("||");
+}
+
 function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
   const wList = workerKeys.join(", ");
   const lines = [
@@ -144,8 +161,8 @@ function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
     `1. Inspect the repository in read-only mode (do not edit files in this Leader tab).`,
     `2. Propose a parallel task breakdown where independent tasks have disjoint write_scope globs and assign each task a preferred_harness from [${wList}].`,
     `3. Ask the user to confirm or adjust the plan. Do NOT emit the handoff marker until the user explicitly approves.`,
-    `4. Once the user approves, output the handoff marker on a single line at the very end of your reply:`,
-    `${marker} {"title":"Short summary","approvedByUser":true,"tasks":[{"id":"task-1","title":"Task 1","request":"Detailed instructions for worker 1","write_scope":["src/foo/**"],"preferred_harness":"${workerKeys[0] ?? leaderKey}"}]}`,
+    `4. Once the user approves, output the handoff marker on a single line at the very end of your reply (include an optional unique planId like "round-1"):`,
+    `${marker} {"planId":"round-1","title":"Short summary","approvedByUser":true,"tasks":[{"id":"task-1","title":"Task 1","request":"Detailed instructions for worker 1","write_scope":["src/foo/**"],"preferred_harness":"${workerKeys[0] ?? leaderKey}"}]}`,
     ``,
     `5. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
     `   - Stampede will automatically launch worker terminals named "<task-id> (<harness>)".`,
@@ -155,7 +172,7 @@ function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
     `   - If a worker has a dependency on another worker's deliverable, clearly explain that it is paused waiting on that handoff.`,
     `   - If a worker finished, verify its tickets, git commits, or diffs, and report the completion evidence.`,
     ``,
-    `6. You can coordinate multiple rounds of tasks in this same Leader session. Whenever a round finishes or new work is ready, simply propose the next batch of tasks, get user confirmation, and emit another handoff marker (\`${marker} {...}\`). Stampede will automatically detect the new plan and dispatch the next round of parallel workers.`,
+    `6. You can coordinate multiple rounds of tasks in this same Leader session. Whenever a round finishes or new work is ready, simply propose the next batch of tasks, get user confirmation, and emit another handoff marker (\`${marker} {"planId":"round-2", ...}\`). Stampede will automatically detect the new plan and dispatch the next round of parallel workers.`,
   ];
   if (userGoal && userGoal.trim()) {
     lines.push(``, `User's initial goal: ${userGoal.trim()}`);
@@ -337,6 +354,7 @@ export default class StampedeMod extends View {
       phase: "planning",
       leaderTabName: `Leader (${leaderAgent.name})`,
       dispatched: false,
+      dispatchedPlanIds: [],
       lastPlanSignature: null,
       round: 0,
       tasks: [],
@@ -374,12 +392,18 @@ export default class StampedeMod extends View {
     const activeRun = shared(RUN_KEY);
     if (!activeRun || this.dispatching) return;
 
+    // Guard: never dispatch a new round while any worker from the current round is still actively working
+    const hasRunningWorkers = (activeRun.tasks ?? []).some((task) => {
+      const live = this.findWorkerLiveStatus(activeRun, task);
+      return live?.status === "working";
+    });
+
     const space = spaces().find((s) => s.id === activeRun.spaceId) ?? spaces().find((s) => s.active);
     const leaderTab = space?.tabs?.find((t) => t.name === activeRun.leaderTabName);
     const leaderPane = leaderTab && panes().find((p) => p.tab === leaderTab.id && p.terminal);
     const termAddr = leaderPane?.terminal;
 
-    if (termAddr) {
+    if (termAddr && !hasRunningWorkers) {
       cx.spawn(async (cx) => {
         if (this.dispatching) return;
         try {
@@ -389,26 +413,18 @@ export default class StampedeMod extends View {
           if (!parsed || parsed.approvedByUser !== true || !Array.isArray(parsed.tasks) || parsed.tasks.length === 0) {
             return;
           }
-          const sig = JSON.stringify(
-            parsed.tasks.map((t) => ({
-              id: t.id,
-              request: t.request || t.description || "",
-              scope: t.write_scope,
-              harness: t.preferred_harness || t.harness,
-            })),
-          );
-          const currentTasksSig = JSON.stringify(
-            (activeRun.tasks ?? []).map((t) => ({
-              id: t.id,
-              request: t.request || t.description || "",
-              scope: t.write_scope,
-              harness: t.preferred_harness || t.harness,
-            })),
-          );
-          if (sig === activeRun.lastPlanSignature || (activeRun.dispatched && sig === currentTasksSig)) {
+          const planId = canonicalPlanId(parsed);
+          const dispatchedIds = Array.isArray(activeRun.dispatchedPlanIds)
+            ? activeRun.dispatchedPlanIds
+            : [];
+          if (dispatchedIds.includes(planId)) {
             return;
           }
-          await this.dispatchWorkers(activeRun, parsed, sig, cx);
+          // Also check current tasks canonical ID in case dispatchedPlanIds was not yet populated
+          if (activeRun.dispatched && canonicalPlanId(activeRun) === planId) {
+            return;
+          }
+          await this.dispatchWorkers(activeRun, parsed, planId, cx);
         } catch {}
       });
     }
@@ -418,19 +434,26 @@ export default class StampedeMod extends View {
     }
   }
 
-  async dispatchWorkers(activeRun, plan, sig, cx) {
+  async dispatchWorkers(activeRun, plan, planId, cx) {
     const current = shared(RUN_KEY);
     if (!current || current.id !== activeRun.id || this.dispatching) return;
 
-    const currentTasksSig = JSON.stringify(
-      (current.tasks ?? []).map((t) => ({
-        id: t.id,
-        request: t.request || t.description || "",
-        scope: t.write_scope,
-        harness: t.preferred_harness || t.harness,
-      })),
-    );
-    if (sig === current.lastPlanSignature || (current.dispatched && sig === currentTasksSig)) {
+    const dispatchedIds = Array.isArray(current.dispatchedPlanIds)
+      ? current.dispatchedPlanIds
+      : [];
+    if (dispatchedIds.includes(planId)) {
+      return;
+    }
+    if (current.dispatched && canonicalPlanId(current) === planId) {
+      return;
+    }
+
+    // Double check: refuse if workers from current round are actively working
+    const hasRunningWorkers = (current.tasks ?? []).some((task) => {
+      const live = this.findWorkerLiveStatus(current, task);
+      return live?.status === "working";
+    });
+    if (hasRunningWorkers) {
       return;
     }
 
@@ -442,12 +465,16 @@ export default class StampedeMod extends View {
 
     const round = (current.round || 0) + 1;
     const previousTasks = current.tasks ?? [];
-    const prevIds = new Set(previousTasks.map((t) => t.id));
+    const allHistoricalIds = new Set([
+      ...(current.history ?? []).flatMap((h) => (h.tasks ?? []).map((t) => t.id)),
+      ...previousTasks.map((t) => t.id),
+    ]);
 
     const updated = {
       ...current,
       dispatched: true,
-      lastPlanSignature: sig,
+      dispatchedPlanIds: [...dispatchedIds, planId],
+      lastPlanSignature: planId,
       round,
       phase: "running",
       sameCheckout: wantsSameCheckout,
@@ -458,7 +485,14 @@ export default class StampedeMod extends View {
       ],
       tasks: plan.tasks.map((t, idx) => {
         const rawId = (t.id || `task-${idx + 1}`).replace(/[^A-Za-z0-9._-]+/g, "-");
-        const id = round > 1 && prevIds.has(rawId) ? `${rawId}-r${round}` : rawId;
+        let id = rawId;
+        let suffix = 2;
+        while (allHistoricalIds.has(id)) {
+          id = `${rawId}-r${suffix}`;
+          suffix++;
+        }
+        allHistoricalIds.add(id);
+
         const harness = t.preferred_harness || t.harness || current.workers[idx % current.workers.length] || current.leader;
         return {
           id,

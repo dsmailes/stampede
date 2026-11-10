@@ -358,8 +358,8 @@ export function buildLeaderPrompt(opts: { leader: string; workers: string[]; mar
     `2. Inspect the repository in read-only mode as needed. Do NOT edit files directly from this Leader tab — workers will execute in isolated git worktrees.`,
     `3. Propose a clear parallel task breakdown where independent tasks have **disjoint \`write_scope\` globs** (no two parallel tasks may touch the same file) and assign each task a \`preferred_harness\` from [${workerList}].`,
     `4. Ask the user to confirm or adjust the plan. Do NOT emit the final marker until the user explicitly approves the plan.`,
-    `5. Once the user approves, output the handoff marker at the very end of your message on a single line with valid JSON:`,
-    `${opts.marker} {"title":"Short summary","approvedByUser":true,"tasks":[{"id":"task-1","title":"Task 1","request":"Detailed instructions for worker 1","write_scope":["src/foo/**"],"depends_on":[],"preferred_harness":"${opts.workers[0] ?? opts.leader}"}]}`,
+    `5. Once the user approves, output the handoff marker at the very end of your message on a single line with valid JSON (include a unique planId like "round-1"):`,
+    `${opts.marker} {"planId":"round-1","title":"Short summary","approvedByUser":true,"tasks":[{"id":"task-1","title":"Task 1","request":"Detailed instructions for worker 1","write_scope":["src/foo/**"],"depends_on":[],"preferred_harness":"${opts.workers[0] ?? opts.leader}"}]}`,
     ``,
     `6. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
     `   - Stampede will automatically launch worker terminals named "<task-id> (<harness>)".`,
@@ -369,7 +369,7 @@ export function buildLeaderPrompt(opts: { leader: string; workers: string[]; mar
     `   - If a worker has a dependency on another worker's deliverable, clearly report that it is paused waiting on that handoff.`,
     `   - If a worker finished, verify its tickets, git commits, or diffs, and report the completion evidence.`,
     ``,
-    `7. You can coordinate multiple rounds of tasks in this same Leader session. Whenever a round finishes or new work is ready, simply propose the next batch of tasks, get user confirmation, and emit another handoff marker (\`${opts.marker} {...}\`). Stampede will automatically detect the new plan and dispatch the next round of parallel workers.`,
+    `7. You can coordinate multiple rounds of tasks in this same Leader session. Whenever a round finishes or new work is ready, simply propose the next batch of tasks, get user confirmation, and emit another handoff marker (\`${opts.marker} {"planId":"round-2", ...}\`). Stampede will automatically detect the new plan and dispatch the next round of parallel workers.`,
   ].join("\n");
 }
 
