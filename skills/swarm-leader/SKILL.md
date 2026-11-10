@@ -1,6 +1,6 @@
 ---
 name: swarm-leader
-description: Decomposes multi-component coding requests into bounded Stampede task contracts, previews and approves dependency DAGs, runs Claude Code and Codex workers concurrently in isolated git worktrees, and integrates verified branches safely.
+description: Decomposes multi-component coding requests into bounded Stampede task contracts, previews and approves dependency DAGs, runs any Herdr-supported coding harnesses concurrently in isolated git worktrees, and integrates verified branches safely.
 ---
 
 # Stampede Swarm Leader Skill

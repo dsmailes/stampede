@@ -8,6 +8,35 @@ import { join } from "node:path";
 
 export type EstimatedCapacity = "available" | "throttled" | "exhausted" | "unknown";
 
+/** All agent harness `--kind` identifiers supported by Herdr (`herdr integration install <kind>`). */
+export const HERDR_HARNESS_KINDS = [
+  "claude",
+  "codex",
+  "agy",
+  "gemini",
+  "cursor",
+  "opencode",
+  "copilot",
+  "cline",
+  "amp",
+  "droid",
+  "kiro",
+  "devin",
+  "kimi",
+  "qwen",
+  "grok",
+  "hermes",
+  "kilo",
+  "qodercli",
+  "letta",
+  "maki",
+  "muse",
+  "omp",
+  "mastracode",
+  "pi",
+] as const;
+export type HerdrHarnessKind = (typeof HERDR_HARNESS_KINDS)[number];
+
 export interface HarnessCapabilities {
   id: string;
   installed: boolean;
@@ -72,10 +101,68 @@ export function defaultSkillSearchDirs(harnessId: string, projectRoot?: string, 
   }
   dirs.push(join(home, ".agents", "skills"));
   dirs.push(join(home, `.${harnessId}`, "skills"));
-  if (harnessId === "agy") {
+  if (harnessId === "agy" || harnessId === "gemini") {
     dirs.push(join(home, ".gemini", "skills"));
   }
   return dirs;
+}
+
+/** Generic Herdr harness adapter supporting any `--kind` in `HERDR_HARNESS_KINDS` (or custom kind). */
+export class GenericHarnessAdapter implements HarnessAdapterContract {
+  constructor(
+    readonly id: string,
+    private readonly probe: ProbeRunner = defaultProbeRunner,
+    private readonly skillDirs?: readonly string[],
+  ) {}
+
+  async detect(): Promise<{ installed: boolean; version?: string }> {
+    const r = await this.probe(this.id, ["--version"]);
+    if (r.code !== 0) return { installed: false };
+    const version = r.stdout.trim().split(/\r?\n/)[0]?.trim();
+    return { installed: true, ...(version ? { version } : {}) };
+  }
+
+  async checkReady(): Promise<{ ready: boolean; reason?: string }> {
+    const det = await this.detect();
+    if (!det.installed) return { ready: false, reason: `${this.id} CLI not installed on PATH` };
+    return { ready: true };
+  }
+
+  discoverSkills(projectRoot?: string): string[] {
+    const dirs = this.skillDirs ?? defaultSkillSearchDirs(this.id, projectRoot);
+    return scanSkillDirs(dirs);
+  }
+
+  async capabilities(projectRoot?: string): Promise<HarnessCapabilities> {
+    const det = await this.detect();
+    const installedSkills = this.discoverSkills(projectRoot);
+    if (!det.installed) {
+      return {
+        id: this.id,
+        installed: false,
+        ready: false,
+        reason: `${this.id} CLI not installed on PATH`,
+        installedSkills,
+        estimatedCapacity: "unknown",
+      };
+    }
+    return {
+      id: this.id,
+      installed: true,
+      version: det.version,
+      ready: true,
+      installedSkills,
+      estimatedCapacity: "available",
+    };
+  }
+}
+
+export function createHarnessAdapter(
+  id: string,
+  probe: ProbeRunner = defaultProbeRunner,
+  skillDirs?: readonly string[],
+): HarnessAdapterContract {
+  return new GenericHarnessAdapter(id, probe, skillDirs);
 }
 
 export interface RateLimitSignal {

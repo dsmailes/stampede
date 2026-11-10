@@ -4,9 +4,12 @@
 //   a delimited section when `apply: true` is explicitly passed.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { ClaudeHarnessAdapter } from "./adapters/claude.js";
-import { CodexHarnessAdapter } from "./adapters/codex.js";
-import type { HarnessCapabilities, ProbeRunner } from "./adapters/harnesses.js";
+import {
+  HERDR_HARNESS_KINDS,
+  createHarnessAdapter,
+  type HarnessCapabilities,
+  type ProbeRunner,
+} from "./adapters/harnesses.js";
 
 export const SWARM_POLICY_MARKER_START = "<!-- stampede:swarm-policy:start -->";
 export const SWARM_POLICY_MARKER_END = "<!-- stampede:swarm-policy:end -->";
@@ -40,6 +43,8 @@ export interface InitOptions {
   repo: string;
   /** Apply proposed file additions (default: false — preview/propose only). */
   apply?: boolean;
+  /** Optional list of Herdr harness kinds to probe (defaults to all HERDR_HARNESS_KINDS). */
+  harnessKinds?: readonly string[];
   /** Optional probe runner override for deterministic tests. */
   probeRunner?: ProbeRunner;
   /** Optional custom skill directories for deterministic tests. */
@@ -55,13 +60,19 @@ export interface InitResult {
 
 export async function initProject(opts: InitOptions): Promise<InitResult> {
   const apply = opts.apply === true;
-  const claude = new ClaudeHarnessAdapter(opts.probeRunner, opts.skillDirs);
-  const codex = new CodexHarnessAdapter(opts.probeRunner, opts.skillDirs);
-
-  const [claudeCap, codexCap] = await Promise.all([
-    claude.capabilities(opts.repo),
-    codex.capabilities(opts.repo),
-  ]);
+  const kindsToProbe = opts.harnessKinds ?? HERDR_HARNESS_KINDS;
+  const probed = await Promise.all(
+    kindsToProbe.map((kind) =>
+      createHarnessAdapter(kind, opts.probeRunner, opts.skillDirs).capabilities(opts.repo),
+    ),
+  );
+  const harnesses: Record<string, HarnessCapabilities> = {};
+  for (const cap of probed) {
+    // Always include explicitly requested kinds, primary defaults (claude/codex), and any installed harness
+    if (opts.harnessKinds || cap.installed || cap.id === "claude" || cap.id === "codex") {
+      harnesses[cap.id] = cap;
+    }
+  }
 
   const proposals: FileProposal[] = [];
 
@@ -180,10 +191,7 @@ export async function initProject(opts: InitOptions): Promise<InitResult> {
   return {
     repo: opts.repo,
     applied: apply,
-    harnesses: {
-      claude: claudeCap,
-      codex: codexCap,
-    },
+    harnesses,
     proposals,
   };
 }

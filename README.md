@@ -1,6 +1,6 @@
 # Stampede (`community.stampede`)
 
-**Stampede** is a multi-harness orchestration plugin for [Herdr](https://herdr.dev) (`>= 0.9.3`) that coordinates **Claude Code** and **Codex** concurrently on the same repository using isolated Git worktrees, durable SQLite task leases, git ground-truth verification, and a serialized integration queue.
+**Stampede** is a multi-harness orchestration plugin for [Herdr](https://herdr.dev) (`>= 0.9.3`) that coordinates **any coding harness supported by Herdr** (`claude`, `codex`, `agy`, `gemini`, `cursor`, `opencode`, `copilot`, `cline`, `amp`, `droid`, `kiro`, `devin`, etc.) concurrently on the same repository using isolated Git worktrees, durable SQLite task leases, git ground-truth verification, and a serialized integration queue.
 
 ## Features
 
@@ -97,6 +97,6 @@ STAMPEDE_ALLOW_LOCAL_STATE=1 node dist/cli.js integrate \
 ## Documentation
 
 - [`docs/herdr-api-mapping.md`](docs/herdr-api-mapping.md) — Verified Herdr CLI `0.9.3` schemas, error codes, and operational behavior.
-- [`docs/provider-compatibility.md`](docs/provider-compatibility.md) — Claude Code / Codex compatibility matrix, rate-limit handling, and folder-trust behavior.
+- [`docs/provider-compatibility.md`](docs/provider-compatibility.md) — Herdr harness compatibility matrix (`claude`, `codex`, `agy`, `gemini`, `cursor`, `opencode`, etc.), rate-limit handling, and folder-trust behavior.
 - [`skills/swarm-leader/SKILL.md`](skills/swarm-leader/SKILL.md) — Leader harness skill for conversational planning and orchestration.
 - [`templates/AGENTS.swarm.md`](templates/AGENTS.swarm.md) — Delimited project policy template for `AGENTS.md`.

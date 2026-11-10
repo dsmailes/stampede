@@ -9,6 +9,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { HerdrAdapter } from "./adapters/herdr.js";
 import { createGitAdapter } from "./adapters/git.js";
+import { HERDR_HARNESS_KINDS } from "./adapters/harnesses.js";
 import { Store } from "./storage/store.js";
 import type { TaskContract } from "./storage/contract.js";
 import {
@@ -61,13 +62,13 @@ export function parseArgs(argv: string[]): { pos: string[]; opts: Record<string,
 }
 
 function detectHarness(): string {
-  for (const h of ["codex", "claude", "agy"]) {
+  for (const h of HERDR_HARNESS_KINDS) {
     try {
       execFileSync("which", [h], { stdio: "ignore" });
       return h;
     } catch { /* next */ }
   }
-  throw new Error("no supported harness (codex/claude/agy) found on PATH; pass --harness");
+  throw new Error(`no supported Herdr harness (${HERDR_HARNESS_KINDS.slice(0, 6).join("/")}/...) found on PATH; pass --harness`);
 }
 
 const str = (v: string | true | undefined): string | undefined => (typeof v === "string" ? v : undefined);
