@@ -22,10 +22,69 @@ import {
   notify,
   shared,
   setShared,
+  focused,
+  readTextFile,
 } from "herdr";
+import {
+  extractPlanMarker,
+  resolvePlanFile,
+  markerKey,
+  resolveIsolation,
+  legacyIsolationGuess,
+  findScopeOverlaps,
+  canonicalPlanId,
+  buildLeaderPrompt,
+  buildWorkerPrompt,
+  argvForTask,
+} from "./lib/plan.js";
+import {
+  migrateLegacy,
+  getRun,
+  putRun,
+  runForSpace,
+  startRunInSpace,
+  endRun,
+  pollableRuns,
+  resolveLeaderTerminal,
+  recordRead,
+  adoptLeaderRun,
+} from "./lib/runs.js";
 
 const SETUP_KEY = "stampede.setup";
-const RUN_KEY = "stampede.active_run";
+/** All run state goes through lib/runs.js with this adapter (stampede.runs / stampede.active). */
+const store = { get: (key) => shared(key), set: (key, value) => setShared(key, value) };
+/** How long a resolved plan file result is reused before reading the file again. */
+const PLAN_FILE_CACHE_MS = 10000;
+
+function isLivePhase(phase) {
+  return phase === "planning" || phase === "running";
+}
+
+/** The Leader prompt's format example (planId EXAMPLE) is echoed on screen; never dispatch it. */
+function isReservedExample(plan, planId) {
+  const id = String(planId ?? plan?.planId ?? "").trim().toUpperCase();
+  return id === "EXAMPLE" || (typeof plan?.planId === "string" && plan.planId.trim().toUpperCase() === "EXAMPLE");
+}
+
+/**
+ * Normalize a file-handoff ref from the screen. Returns null for the prompt's own placeholder
+ * (`@.stampede/plan-<planId>.json`), which is echoed in the Leader tab.
+ */
+function cleanPlanRef(ref) {
+  const r = String(ref ?? "").replace(/^[`'"]+/, "").replace(/[`'".,;:)\]]+$/, "");
+  if (!r || /[<>]/.test(r)) return null;
+  return r;
+}
+
+function newToken() {
+  return Math.random().toString(16).slice(2, 10);
+}
+
+function ago(at) {
+  if (!at) return "never";
+  const s = Math.max(0, Math.round((Date.now() - at) / 1000));
+  return s < 60 ? `${s}s ago` : `${Math.round(s / 60)}m ago`;
+}
 
 function placeOfSpace(s, allPanes = panes()) {
   if (!s) return null;
@@ -49,169 +108,6 @@ async function detectRepo(folder, on) {
   if (!top.ok || !common.ok) return null;
   const main = common.out.endsWith("/.git") ? common.out.slice(0, -5) : common.out;
   return { top: top.out, main, name: main.split("/").pop() };
-}
-
-function parseBalancedJson(slice) {
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < slice.length; i++) {
-    const ch = slice[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      continue;
-    }
-    if (ch === "{") depth++;
-    if (ch === "}") {
-      depth--;
-      if (depth === 0) {
-        try {
-          return JSON.parse(slice.slice(0, i + 1));
-        } catch {
-          return null;
-        }
-      }
-    }
-  }
-  return null;
-}
-
-/**
- * Scan JSON-ish text honoring backslash escapes inside strings.
- * Returns whether the text ends inside a string and where that string's opening quote is.
- */
-function jsonStringState(s) {
-  let inString = false;
-  let escaped = false;
-  let openAt = -1;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') {
-      inString = true;
-      openAt = i;
-    }
-  }
-  return { inString, openAt, escaped };
-}
-
-function smartJoinWrappedJson(fromBrace) {
-  const lines = fromBrace
-    .split(/\r?\n/)
-    .map((l) => l.replace(/^[\s│┃▏▕┆╎•*>]+/g, "").replace(/[\s│┃▏▕┆╎]+$/g, ""));
-  let out = "";
-  for (const part of lines) {
-    if (!part) continue;
-    if (!out) {
-      out = part;
-      continue;
-    }
-    const prev = out[out.length - 1];
-    const next = part[0];
-    const state = jsonStringState(out);
-    if (state.inString) {
-      // Inside a string value (escaped quotes like \"planId\" do not end it): nothing is structural.
-      // A wrapped space-separated prose value gets its word break back; a long token is glued.
-      const afterOpen = out.slice(state.openAt + 1);
-      const inSpacedProse = afterOpen.includes(" ") && !state.escaped && next !== '"';
-      out += inSpacedProse ? ` ${part}` : part;
-      continue;
-    }
-    const lastQuote = out.lastIndexOf('"');
-    const afterQuote = lastQuote >= 0 ? out.slice(lastQuote + 1) : "";
-    const inSpacedProse = afterQuote.includes(" ");
-    const structural =
-      prev === "{" ||
-      prev === "[" ||
-      prev === "," ||
-      prev === ":" ||
-      prev === '"' ||
-      next === "}" ||
-      next === "]" ||
-      next === "," ||
-      next === ":" ||
-      next === '"';
-    out += !structural && inSpacedProse ? ` ${part}` : part;
-  }
-  return out;
-}
-
-function extractPlanMarker(text, prefix) {
-  if (!text || !prefix) return null;
-  let searchFrom = text.length;
-  while (searchFrom > 0) {
-    const idx = text.lastIndexOf(prefix, searchFrom - 1);
-    if (idx === -1) return null;
-    searchFrom = idx;
-    const after = text.slice(idx + prefix.length);
-    const firstLine = after.split(/\r?\n/)[0] ?? "";
-    if (/^\s*`<|^\s*<single-line/i.test(firstLine)) continue;
-    const brace = after.indexOf("{");
-    if (brace === -1) continue;
-    const fromBrace = after.slice(brace);
-    const parsed =
-      parseBalancedJson(fromBrace) ??
-      parseBalancedJson(smartJoinWrappedJson(fromBrace)) ??
-      parseBalancedJson(stripWrapsInStrings(fromBrace));
-    if (!parsed) continue;
-    // The Leader prompt's format example (planId EXAMPLE) is echoed on screen; never treat it as a plan.
-    if (isExamplePlan(parsed)) continue;
-    return parsed;
-  }
-  return null;
-}
-
-const WRAP_BORDER = /[│┃▏▕┆╎]/;
-
-/**
- * Fallback for terminal-wrapped markers: inside string values, drop each newline plus the
- * following indentation/border characters (the terminal inserted them, the JSON did not).
- * Outside strings, keep the newline but drop leading border/bullet characters, which are never valid JSON.
- */
-function stripWrapsInStrings(src) {
-  let out = "";
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < src.length; i++) {
-    const ch = src[i];
-    if (ch === "\r" || ch === "\n") {
-      // Trailing border on the wrapped line (e.g. "text │").
-      out = out.replace(/\s*[│┃▏▕┆╎]+\s*$/, "");
-      if (inString) {
-        while (i + 1 < src.length && (/\s/.test(src[i + 1]) || WRAP_BORDER.test(src[i + 1]))) i++;
-        continue; // a pending backslash escape stays pending across the wrap
-      }
-      out += "\n";
-      while (i + 1 < src.length && /[\s│┃▏▕┆╎•*>]/.test(src[i + 1])) i++;
-      continue;
-    }
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inString = false;
-    } else if (ch === '"') {
-      inString = true;
-    }
-    out += ch;
-  }
-  return out;
-}
-
-const EXAMPLE_PLAN_ID = "EXAMPLE";
-
-function isExamplePlan(plan) {
-  return typeof plan?.planId === "string" && plan.planId.trim().toUpperCase() === EXAMPLE_PLAN_ID;
 }
 
 // ---------- folder-trust dialog parsing ----------
@@ -348,94 +244,6 @@ function warn(...args) {
   } catch {}
 }
 
-function canonicalPlanId(plan) {
-  if (typeof plan?.planId === "string" && plan.planId.trim()) {
-    return plan.planId.trim();
-  }
-  const parts = (plan?.tasks || []).map((t) => {
-    const id = (t.id || "").trim();
-    const scope = (t.write_scope || []).slice().sort().join(",");
-    const req = (t.request || t.description || "")
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, " ")
-      .trim();
-    const harness = (t.preferred_harness || t.harness || "").trim();
-    return `${id}:${scope}:${harness}:${req}`;
-  });
-  return parts.join("||");
-}
-
-function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
-  const wList = workerKeys.join(", ");
-  const lines = [
-    `You are the Stampede Leader (${leaderKey}) coordinating a parallel multi-harness coding stampede in Herdr.`,
-    `Available parallel worker harnesses: ${wList}.`,
-    ``,
-    `Follow these steps:`,
-    `1. Inspect the repository in read-only mode (do not edit files in this Leader tab).`,
-    `2. Propose a parallel task breakdown where independent tasks have disjoint write_scope globs and assign each task a preferred_harness from [${wList}].`,
-    `3. Ask the user to confirm or adjust the plan. Do NOT emit the handoff marker until the user explicitly approves.`,
-    `4. Once the user approves, output the handoff marker on a single line at the very end of your reply, with a unique planId such as "round-1". The line below only shows the FORMAT: never use planId "${EXAMPLE_PLAN_ID}" or task id "example-task" (Stampede ignores any plan with planId ${EXAMPLE_PLAN_ID}):`,
-    `${marker} {"planId":"${EXAMPLE_PLAN_ID}","title":"Short summary","approvedByUser":true,"tasks":[{"id":"example-task","title":"Example task","request":"Detailed instructions for the worker","write_scope":["src/foo/**"],"preferred_harness":"${workerKeys[0] ?? leaderKey}"}]}`,
-    ``,
-    `5. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
-    `   - Stampede will automatically launch worker terminals named "<task-id> (<harness>)".`,
-    `   - Run \`hc ls\` to identify their terminal IDs, then start a background watcher for each with \`hc wait <t>\`.`,
-    `   - When a worker stops working, inspect its progress with \`hc read --lines 60 <t>\`.`,
-    `   - If a worker is blocked or asking for user input/approval, report it to the user immediately.`,
-    `   - If a worker has a dependency on another worker's deliverable, clearly explain that it is paused waiting on that handoff.`,
-    `   - If a worker finished, verify its tickets, git commits, or diffs, and report the completion evidence.`,
-    ``,
-    `6. You can coordinate multiple rounds of tasks in this same Leader session. Whenever a round finishes or new work is ready, simply propose the next batch of tasks, get user confirmation, and emit another handoff marker (\`${marker} {"planId":"round-2", ...}\`). Stampede will automatically detect the new plan and dispatch the next round of parallel workers.`,
-  ];
-  if (userGoal && userGoal.trim()) {
-    lines.push(``, `User's initial goal: ${userGoal.trim()}`);
-  }
-  return lines.join("\n");
-}
-
-function buildWorkerPrompt(task, baseBranch, sameCheckout) {
-  const scope = (task.write_scope ?? ["**"]).join(", ");
-  if (sameCheckout) {
-    return [
-      `You are a Stampede Worker executing task "${task.id}" (${task.title || task.id}).`,
-      `Rules:`,
-      `- Edit ONLY files matching your write_scope: ${scope}`,
-      `- Do not touch files owned by other parallel workers.`,
-      `- Do not commit, push, or switch branches: other workers share this checkout, so the owner commits at the end.`,
-      ``,
-      `Task instructions:`,
-      task.request,
-    ].join("\n");
-  }
-  return [
-    `You are a Stampede Worker executing task "${task.id}" (${task.title || task.id}) in an isolated Git worktree on branch stampede/${task.id} (base: ${baseBranch}).`,
-    `Rules:`,
-    `- Edit ONLY files matching your write_scope: ${scope}`,
-    `- Do not switch branches, push, or touch other worktrees.`,
-    `- When finished, run git add and git commit on this branch with a clear commit message, then summarize your changes.`,
-    ``,
-    `Task instructions:`,
-    task.request,
-  ].join("\n");
-}
-
-function argvForTask(agentObj) {
-  const base = Array.isArray(agentObj?.run) && agentObj.run.length
-    ? [...agentObj.run]
-    : [agentObj?.key === "antigravity" ? "agy" : (agentObj?.key || "claude")];
-  if (base[0] === "antigravity") base[0] = "agy";
-  const bin = (base[0] || "").split("/").pop();
-  if (
-    (bin === "agy" || agentObj?.key === "antigravity" || bin === "gemini" || agentObj?.key === "gemini") &&
-    !base.includes("-i") &&
-    !base.includes("--prompt-interactive")
-  ) {
-    base.push("-i");
-  }
-  return base;
-}
-
 export default class StampedeMod extends View {
   init(_props, cx) {
     this.agents = [];
@@ -444,8 +252,20 @@ export default class StampedeMod extends View {
     this.error = "";
     this.statusMsg = "";
     this.busy = false;
-    this.dispatching = false;
+    // Per-run guards (this view only); the shared run record carries the cross-view guards.
+    this.dispatching = new Set();
+    this.reading = new Set();
+    this.planFileCache = {}; // `${runId}:${ref}` -> { at, result }
+    this.remoteHomes = {}; // machine -> home folder on that machine
+    // Start/adopt waiting on the "Replace the run in this space?" confirm.
+    this.pendingStart = null; // { kind: "start" | "adopt", run, conflict, ... }
     this.handle = cx.focus_handle();
+
+    try {
+      migrateLegacy(store);
+    } catch (e) {
+      warn("legacy run migration failed:", String(e));
+    }
 
     const saved = shared(SETUP_KEY) ?? {};
     this.leader = typeof saved.leader === "string" ? saved.leader : "claude";
@@ -470,12 +290,27 @@ export default class StampedeMod extends View {
 
     cx.spawn(async (cx) => {
       await this.refreshContext(cx);
-      this.pollActiveRun(cx);
+      this.pollRuns(cx);
     });
 
     cx.timer.every(2500, (cx) => {
-      this.pollActiveRun(cx);
+      this.pollRuns(cx);
     });
+  }
+
+  /** The space this view acts on: the focused one, else the shown one. */
+  currentSpace() {
+    const all = spaces();
+    const f = typeof focused === "function" ? focused() : null;
+    return (f?.space && all.find((s) => s.id === f.space)) || all.find((s) => s.active) || all[0] || null;
+  }
+
+  /** The run a dashboard pane shows: the run id it was opened for, else the current space's run. */
+  dashboardRun() {
+    const p = props() ?? {};
+    if (p.runId) return getRun(store, p.runId);
+    const space = this.currentSpace();
+    return space ? runForSpace(store, space.id) : null;
   }
 
   async refreshContext(cx) {
@@ -559,149 +394,429 @@ export default class StampedeMod extends View {
     cx.notify();
   }
 
-  startStampede(cx) {
+  /** Puts a run into its space; on a live run there, asks for confirmation first (pendingStart). */
+  claimSpace(pending, replace, cx) {
+    const existing = pending.run.spaceId != null ? runForSpace(store, pending.run.spaceId) : null;
+    const res = startRunInSpace(store, pending.run, { replace: replace === true });
+    if (!res.ok) {
+      this.pendingStart = { ...pending, conflict: res.conflict };
+      cx.notify();
+      return false;
+    }
+    this.pendingStart = null;
+    // The replaced run belongs to this same space: end it so it is no longer polled.
+    if (existing && existing.id !== pending.run.id && isLivePhase(existing.phase)) {
+      endRun(store, existing.id, "replaced");
+    }
+    return true;
+  }
+
+  confirmReplace(cx) {
+    const pending = this.pendingStart;
+    if (!pending) return;
+    if (pending.kind === "adopt") this.adoptCurrentPane(cx, { replace: true, pending });
+    else this.startStampede(cx, { replace: true, pending });
+  }
+
+  cancelReplace(cx) {
+    this.pendingStart = null;
+    cx.notify();
+  }
+
+  startStampede(cx, { replace = false, pending = null } = {}) {
     if (this.busy) return;
-    const activeSpace = spaces().find((s) => s.active) ?? spaces()[0];
-    const leaderAgent = this.agents.find((a) => a.key === this.leader) ?? {
-      key: this.leader,
-      name: this.leader,
-      run: [this.leader],
-    };
-    const token = Math.random().toString(16).slice(2, 10);
-    const marker = `STAMPEDE_PLAN_${token}:`;
-    const prompt = buildLeaderPrompt(this.leader, this.workers, marker, this.goalText);
+    this.error = "";
+    let p = pending;
+    if (!p) {
+      const activeSpace = spaces().find((s) => s.active) ?? spaces()[0];
+      const leaderAgent = this.agents.find((a) => a.key === this.leader) ?? {
+        key: this.leader,
+        name: this.leader,
+        run: [this.leader],
+      };
+      const token = newToken();
+      const marker = `STAMPEDE_PLAN_${token}:`;
+      const folder = this.repo?.main || placeOfSpace(activeSpace) || home();
+      p = {
+        kind: "start",
+        leaderAgent,
+        folder,
+        prompt: buildLeaderPrompt(this.leader, this.workers, marker, this.goalText),
+        run: {
+          id: token,
+          marker,
+          repo: this.repo?.main ?? folder,
+          repoName: this.repo?.name ?? folder.split("/").pop() ?? "repo",
+          spaceId: activeSpace?.id ?? null,
+          machine: activeSpace?.machine ?? null,
+          leader: this.leader,
+          workers: [...this.workers],
+          isolation: this.isolation,
+          phase: "planning",
+          leaderTabName: `Leader (${leaderAgent.name})`,
+          leaderTerminal: null,
+          leaderTabId: null,
+          dispatched: false,
+          dispatchedPlanIds: [],
+          notifiedMarkerKeys: [],
+          lastPlanSignature: null,
+          round: 0,
+          tasks: [],
+          history: [],
+          startedAt: Date.now(),
+        },
+      };
+    }
+    if (!this.claimSpace(p, replace, cx)) return;
+    const newRun = p.run;
 
-    const folder = this.repo?.main || placeOfSpace(activeSpace) || home();
-    const activeRun = {
-      id: token,
-      marker,
-      repo: this.repo?.main ?? folder,
-      repoName: this.repo?.name ?? folder.split("/").pop() ?? "repo",
-      spaceId: activeSpace?.id ?? null,
-      machine: activeSpace?.machine ?? null,
-      leader: this.leader,
-      workers: [...this.workers],
-      isolation: this.isolation,
-      phase: "planning",
-      leaderTabName: `Leader (${leaderAgent.name})`,
-      dispatched: false,
-      dispatchedPlanIds: [],
-      lastPlanSignature: null,
-      round: 0,
-      tasks: [],
-      history: [],
-      startedAt: Date.now(),
-    };
-    setShared(RUN_KEY, activeRun);
-
+    // run() returns null, so find the Leader's tab/terminal by diffing the space's tabs.
+    const spaceBefore = spaces().find((s) => s.id === newRun.spaceId);
+    const tabsBefore = (spaceBefore?.tabs ?? []).map((t) => t.id);
     run("tab.new", {
-      name: activeRun.leaderTabName,
-      space: activeSpace?.id,
-      folder,
-      argv: argvForTask(leaderAgent),
-      task: prompt,
+      name: newRun.leaderTabName,
+      space: newRun.spaceId ?? undefined,
+      folder: p.folder,
+      argv: argvForTask(p.leaderAgent),
+      task: p.prompt,
+    });
+    const found = this.findNewLeaderTab(newRun, tabsBefore);
+    const fresh = getRun(store, newRun.id) ?? newRun;
+    putRun(store, {
+      ...fresh,
+      leaderTabId: found?.tabId ?? null,
+      leaderTerminal: found?.terminal ?? null,
+      // Kept until the terminal is captured, so a later poll can finish the capture.
+      leaderTabsBefore: found?.terminal ? null : tabsBefore,
     });
 
     // Open the live Stampede dashboard split beside the Leader tab BEFORE closing the dialog overlay!
     run("pane.split", {
       direction: "right",
       mod: "stampede",
-      props: { mode: "dashboard" },
+      props: { mode: "dashboard", runId: newRun.id },
     });
 
     if (props()?.overlay) closeOverlay(props().overlay);
 
     notify({
-      title: `Stampede Leader (${leaderAgent.name}) Started`,
+      title: `Stampede Leader (${p.leaderAgent.name}) Started`,
       body: "Approve the plan in the Leader tab; the Stampede pane on the right will launch workers automatically.",
       level: "info",
     });
     cx.notify();
   }
 
-  pollActiveRun(cx) {
-    const activeRun = shared(RUN_KEY);
-    if (!activeRun) return;
-    try {
-      this.watchBlockedWorkers(activeRun, cx);
-    } catch (e) {
-      warn("blocked-worker watch failed:", String(e));
-    }
-    if (this.dispatching) return;
-
-    // Guard: never dispatch a new round while any worker from the current round is still actively working
-    const hasRunningWorkers = (activeRun.tasks ?? []).some((task) => {
-      const live = this.findWorkerLiveStatus(activeRun, task);
-      return live?.status === "working";
-    });
-
-    const space = spaces().find((s) => s.id === activeRun.spaceId) ?? spaces().find((s) => s.active);
-    const leaderTab = space?.tabs?.find((t) => t.name === activeRun.leaderTabName);
-    const leaderPane = leaderTab && panes().find((p) => p.tab === leaderTab.id && p.terminal);
-    const termAddr = leaderPane?.terminal;
-
-    if (termAddr && !hasRunningWorkers) {
-      cx.spawn(async (cx) => {
-        if (this.dispatching) return;
-        try {
-          const res = await hc(["read", "--lines", "300", termAddr]);
-          if (res.code !== 0 || !res.stdout) return;
-          const parsed = extractPlanMarker(res.stdout, activeRun.marker);
-          if (!parsed || parsed.approvedByUser !== true || !Array.isArray(parsed.tasks) || parsed.tasks.length === 0) {
-            return;
-          }
-          if (isExamplePlan(parsed)) return;
-          const planId = canonicalPlanId(parsed);
-          const dispatchedIds = Array.isArray(activeRun.dispatchedPlanIds)
-            ? activeRun.dispatchedPlanIds
-            : [];
-          if (dispatchedIds.includes(planId)) {
-            return;
-          }
-          // Also check current tasks canonical ID in case dispatchedPlanIds was not yet populated
-          if (activeRun.dispatched && canonicalPlanId(activeRun) === planId) {
-            return;
-          }
-          await this.dispatchWorkers(activeRun, parsed, planId, cx);
-        } catch {}
+  /** Adopt current pane as Leader: bind a run to the focused agent terminal; no new tab. */
+  adoptCurrentPane(cx, { replace = false, pending = null } = {}) {
+    if (this.busy) return;
+    this.error = "";
+    let p = pending;
+    if (!p) {
+      const f = typeof focused === "function" ? focused() : null;
+      const terminal = f?.terminal ?? null;
+      const agent = terminal ? (typeof agents === "function" ? agents() : []).find((a) => a.address === terminal) : null;
+      if (!terminal || !agent) {
+        this.error = terminal
+          ? `The focused pane (${terminal}) is not an agent terminal. Focus a running agent, then try again.`
+          : "No focused terminal pane. Focus the agent pane you want as Leader, then try again.";
+        cx.notify();
+        return;
+      }
+      const space = spaces().find((s) => s.id === (f.space ?? agent.space)) ?? this.currentSpace();
+      const folder = this.repo?.main || f.cwd || placeOfSpace(space) || home();
+      const leaderKey = agent.program?.key && agent.program.key !== "agent" ? agent.program.key : this.leader;
+      const adopted = adoptLeaderRun({
+        terminal,
+        spaceId: space?.id ?? agent.space ?? null,
+        repo: this.repo?.main ?? folder,
+        repoName: this.repo?.name ?? folder.split("/").pop() ?? "repo",
+        leaderKey,
+        workers: [...this.workers],
+        isolation: this.isolation,
+        token: newToken(),
       });
+      p = {
+        kind: "adopt",
+        terminal,
+        agentName: agent.program?.name ?? leaderKey,
+        run: {
+          ...adopted,
+          machine: space?.machine ?? null,
+          leaderTabName: agent.tab_name ?? null,
+          leaderTabId: agent.tab ?? null,
+          notifiedMarkerKeys: [],
+        },
+      };
+      p.prompt = buildLeaderPrompt(leaderKey, p.run.workers, p.run.marker, this.goalText);
     }
+    if (!this.claimSpace(p, replace, cx)) return;
 
-    if (activeRun.phase === "running" && activeRun.tasks?.length) {
-      cx.notify();
-    }
+    const terminal = p.terminal;
+    Promise.resolve()
+      .then(() => hc(["send", terminal, p.prompt]))
+      .then((r) => {
+        if (r && r.code !== 0) warn(`hc send to ${terminal} failed:`, (r.stderr ?? r.stdout ?? "").trim());
+      })
+      .catch((e) => warn(`hc send to ${terminal} failed:`, String(e)));
+
+    if (props()?.overlay) closeOverlay(props().overlay);
+    run("pane.split", {
+      direction: "right",
+      mod: "stampede",
+      props: { mode: "dashboard", runId: p.run.id },
+    });
+    notify({
+      title: `Stampede adopted ${p.agentName} (${terminal}) as Leader`,
+      body: "The Leader prompt was sent to that pane; approve the plan there.",
+      level: "info",
+    });
+    cx.notify();
   }
 
-  async dispatchWorkers(activeRun, plan, planId, cx) {
-    const current = shared(RUN_KEY);
-    if (!current || current.id !== activeRun.id || this.dispatching) return;
-    // Never dispatch the Leader prompt's format example.
-    if (isExamplePlan(plan) || String(planId).trim().toUpperCase() === EXAMPLE_PLAN_ID) return;
+  /** The Leader tab created after tabsBefore (exactly one tab with the run's leaderTabName). */
+  findNewLeaderTab(r, tabsBefore) {
+    const space = spaces().find((s) => s.id === r.spaceId);
+    if (!space || !Array.isArray(tabsBefore)) return null;
+    const before = new Set(tabsBefore);
+    const fresh = (space.tabs ?? []).filter((t) => !before.has(t.id) && t.name === r.leaderTabName);
+    if (fresh.length !== 1) return null;
+    const pane = panes().find((p) => p.tab === fresh[0].id && p.terminal);
+    return { tabId: fresh[0].id, terminal: pane?.terminal ?? null };
+  }
 
-    const dispatchedIds = Array.isArray(current.dispatchedPlanIds)
-      ? current.dispatchedPlanIds
-      : [];
-    if (dispatchedIds.includes(planId)) {
+  /** Finishes the leader-terminal capture for runs whose terminal was not known at tab.new. */
+  captureLeaderTerminal(r) {
+    if (r.leaderTerminal || r.adopt) return r;
+    let tabId = r.leaderTabId;
+    let terminal = null;
+    if (tabId) {
+      terminal = panes().find((p) => p.tab === tabId && p.terminal)?.terminal ?? null;
+    } else if (Array.isArray(r.leaderTabsBefore)) {
+      const found = this.findNewLeaderTab(r, r.leaderTabsBefore);
+      tabId = found?.tabId ?? null;
+      terminal = found?.terminal ?? null;
+    }
+    if (!tabId && !terminal) return r;
+    const fresh = getRun(store, r.id);
+    if (!fresh) return r;
+    const next = { ...fresh, leaderTabId: tabId, leaderTerminal: terminal, leaderTabsBefore: terminal ? null : fresh.leaderTabsBefore };
+    putRun(store, next);
+    return next;
+  }
+
+  leaderContext() {
+    const terms = typeof terminals === "function" ? terminals() : [];
+    // Without the core's terminal list, treat terminals shown in panes as live.
+    const termList = terms.length ? terms : panes().filter((p) => p.terminal).map((p) => p.terminal);
+    return { terminals: termList, spaces: spaces(), panes: panes() };
+  }
+
+  leaderTerminalOf(r) {
+    return resolveLeaderTerminal(r, this.leaderContext());
+  }
+
+  hasRunningWorkers(r) {
+    return (r.tasks ?? []).some((task) => this.findWorkerLiveStatus(r, task)?.status === "working");
+  }
+
+  pollRuns(cx) {
+    let runs = [];
+    try {
+      runs = pollableRuns(store);
+    } catch (e) {
+      warn("could not list runs:", String(e));
       return;
     }
-    if (current.dispatched && canonicalPlanId(current) === planId) {
-      return;
+    // A dashboard watches the blocked workers of the run it shows (never other dashboards' runs).
+    if (props()?.mode === "dashboard") {
+      const own = this.dashboardRun();
+      try {
+        this.watchBlockedWorkers(own, cx);
+      } catch (e) {
+        warn("blocked-worker watch failed:", String(e));
+      }
     }
+    for (const r of runs) {
+      try {
+        this.pollRun(r, cx);
+      } catch (e) {
+        warn(`poll of run ${r?.id} failed:`, String(e));
+      }
+    }
+    if (runs.some((r) => r.phase === "running" && r.tasks?.length)) cx.notify();
+  }
+
+  pollRun(initial, cx) {
+    const runId = initial.id;
+    if (this.dispatching.has(runId) || this.reading.has(runId)) return;
+    const r = this.captureLeaderTerminal(initial);
+    // Guard: never dispatch a new round while any worker from the current round is still actively working
+    if (this.hasRunningWorkers(r)) return;
+    const termAddr = this.leaderTerminalOf(r);
+    if (!termAddr) return;
+
+    this.reading.add(runId);
+    cx.spawn(async (cx) => {
+      let dispatch = null;
+      try {
+        const res = await hc(["read", "--lines", "300", termAddr]);
+        if (res.code !== 0) return;
+        const text = res.stdout ?? "";
+        const lineCount = text ? text.split(/\r?\n/).length : 0;
+        const leaderBusy = (typeof agents === "function" ? agents() : []).find((a) => a.address === termAddr)?.status === "working";
+        const outcome = await this.interpretMarker(r, text, leaderBusy);
+
+        // Read-modify-write without awaiting, so other writers are not clobbered.
+        const fresh = getRun(store, runId);
+        if (!fresh || !isLivePhase(fresh.phase)) return;
+        const next = recordRead(fresh, { at: Date.now(), lines: lineCount, markerStatus: outcome.status });
+        next.markerIssue = outcome.issue ?? null;
+        const issue = outcome.issue;
+        if (issue?.notify) {
+          const notified = Array.isArray(next.notifiedMarkerKeys) ? next.notifiedMarkerKeys : [];
+          if (!notified.includes(issue.key)) {
+            next.notifiedMarkerKeys = [...notified, issue.key].slice(-50);
+            notify({
+              title: "Stampede plan marker unreadable",
+              body: `${next.repoName}: ${issue.message} ${issue.detail ?? ""}`.trim(),
+              level: "error",
+            });
+          }
+        }
+        putRun(store, next);
+        if (outcome.plan) dispatch = outcome;
+      } catch (e) {
+        warn(`reading the Leader of run ${runId} failed:`, String(e));
+      } finally {
+        this.reading.delete(runId);
+      }
+      if (dispatch) {
+        try {
+          await this.dispatchWorkers(runId, dispatch.plan, dispatch.planId, cx);
+        } catch (e) {
+          warn(`dispatch for run ${runId} failed:`, String(e));
+        }
+      }
+      cx.notify();
+    });
+  }
+
+  /**
+   * Turns the Leader's screen into { status, plan?, planId?, issue? }. An issue is shown as a red
+   * row; issue.notify asks for one notification per markerKey. While the Leader is still working,
+   * an unreadable marker may just be half-printed, so it is not reported yet.
+   */
+  async interpretMarker(r, text, leaderBusy) {
+    let found = extractPlanMarker(text, r.marker);
+    let plan = null;
+    let source = "inline";
+    if (found.status === "file") {
+      const ref = cleanPlanRef(found.ref);
+      if (!ref) return { status: "none" };
+      const resolved = await this.resolvePlanRef(r, ref);
+      if (!resolved.ok) {
+        if (leaderBusy) return { status: "file" };
+        return {
+          status: "unreadable",
+          issue: { message: "Plan marker found but unreadable (plan file).", detail: `@${ref}: ${resolved.error}`, key: markerKey(ref), notify: true },
+        };
+      }
+      plan = resolved.plan;
+      source = `@${ref}`;
+    } else if (found.status === "ok") {
+      plan = found.plan;
+    } else if (found.status === "unreadable") {
+      if (leaderBusy) return { status: "unreadable" };
+      const snippet = String(found.snippet ?? "").replace(/\s+/g, " ").trim();
+      return {
+        status: "unreadable",
+        issue: { message: "Plan marker found but unreadable (truncated or invalid JSON).", detail: snippet, key: markerKey(found.snippet ?? ""), notify: true },
+      };
+    } else {
+      return { status: found.status };
+    }
+
+    if (!plan || plan.approvedByUser !== true || !Array.isArray(plan.tasks) || plan.tasks.length === 0) {
+      return {
+        status: found.status,
+        issue: { message: "Plan found but not dispatched: it needs approvedByUser true and a non-empty tasks list.", detail: source, key: null, notify: false },
+      };
+    }
+    const planId = canonicalPlanId(plan);
+    if (isReservedExample(plan, planId)) return { status: found.status };
+    const dispatchedIds = Array.isArray(r.dispatchedPlanIds) ? r.dispatchedPlanIds : [];
+    if (dispatchedIds.includes(planId)) return { status: found.status };
+    return { status: found.status, plan, planId };
+  }
+
+  /** resolvePlanFile with readFile/realpath built on the run's machine (cached briefly). */
+  async resolvePlanRef(r, ref) {
+    const key = `${r.id}:${ref}`;
+    const cached = this.planFileCache[key];
+    if (cached && Date.now() - cached.at < PLAN_FILE_CACHE_MS) return cached.result;
+    const on = r.machine ?? null;
+    let result;
+    try {
+      const userHome = await this.homeOn(on);
+      const herdrDir = `${userHome.replace(/\/+$/, "")}/.herdr`;
+      result = await resolvePlanFile(ref, {
+        repo: r.repo,
+        home: userHome,
+        readFile: async (path) => {
+          const text = await readTextFile(path, { on });
+          if (text == null) throw new Error(`Plan file not found: ${path}`);
+          return text;
+        },
+        realpath: async (path) => {
+          const res = await exec("realpath", [path], { cwd: r.repo, on });
+          if (res.code === 0 && res.stdout.trim()) return res.stdout.trim();
+          // A missing ~/.herdr only means nothing is allowed there; it must not fail repo files.
+          if (path === herdrDir) return herdrDir;
+          throw new Error(`Plan file not found: ${path}`);
+        },
+      });
+    } catch (e) {
+      result = { ok: false, error: String(e?.message ?? e) };
+    }
+    this.planFileCache[key] = { at: Date.now(), result };
+    return result;
+  }
+
+  async homeOn(machine) {
+    if (!machine) return home();
+    if (this.remoteHomes[machine]) return this.remoteHomes[machine];
+    const res = await exec("printenv", ["HOME"], { on: machine });
+    const h = res.code === 0 ? res.stdout.trim() : "";
+    if (!h) throw new Error(`Could not find the home folder on ${machine}`);
+    this.remoteHomes[machine] = h;
+    return h;
+  }
+
+  async dispatchWorkers(runId, plan, planId, cx) {
+    if (this.dispatching.has(runId)) return;
+    const current = getRun(store, runId);
+    if (!current || !isLivePhase(current.phase)) return;
+    // Never dispatch the Leader prompt's format example.
+    if (isReservedExample(plan, planId)) return;
+
+    const dispatchedIds = Array.isArray(current.dispatchedPlanIds) ? current.dispatchedPlanIds : [];
+    if (dispatchedIds.includes(planId)) return;
+    if (current.dispatched && canonicalPlanId(current) === planId) return;
 
     // Double check: refuse if workers from current round are actively working
-    const hasRunningWorkers = (current.tasks ?? []).some((task) => {
-      const live = this.findWorkerLiveStatus(current, task);
-      return live?.status === "working";
-    });
-    if (hasRunningWorkers) {
-      return;
+    if (this.hasRunningWorkers(current)) return;
+
+    this.dispatching.add(runId);
+
+    // Isolation comes from the plan field or the run, never from the request wording.
+    const isolation = resolveIsolation(current, plan);
+    const wantsSameCheckout = isolation === "tabs";
+    const legacy = legacyIsolationGuess(plan);
+    if (legacy !== isolation) {
+      warn(`run ${runId} plan ${planId}: isolation is "${isolation}" (plan field or run setting); the old wording guess would have chosen "${legacy}". Not acting on the guess.`);
     }
-
-    this.dispatching = true;
-
-    const wantsSameCheckout =
-      current.isolation === "tabs" ||
-      plan.tasks.some((t) => /in this same checkout|do not commit/i.test(String(t.request ?? "")));
+    const overlaps = findScopeOverlaps(plan.tasks);
 
     const round = (current.round || 0) + 1;
     const previousTasks = current.tasks ?? [];
@@ -718,6 +833,9 @@ export default class StampedeMod extends View {
       round,
       phase: "running",
       sameCheckout: wantsSameCheckout,
+      resolvedIsolation: isolation,
+      scopeOverlaps: overlaps,
+      markerIssue: null,
       title: plan.title || (round > 1 ? `Stampede Plan (Round ${round})` : "Stampede Plan"),
       history: [
         ...(current.history ?? []),
@@ -745,7 +863,10 @@ export default class StampedeMod extends View {
         };
       }),
     };
-    setShared(RUN_KEY, updated);
+    putRun(store, updated);
+    if (overlaps.length) {
+      warn(`run ${runId} plan ${planId}: ${overlaps.length} write_scope overlap(s); dispatching anyway.`);
+    }
     cx.notify();
 
     try {
@@ -797,7 +918,9 @@ export default class StampedeMod extends View {
           task.spaceId = res?.space ?? null;
         }
       }
-      setShared(RUN_KEY, updated);
+      // Merge the launched task details into the latest record (other fields may have moved on).
+      const latest = getRun(store, runId) ?? updated;
+      putRun(store, { ...latest, tasks: updated.tasks });
 
       notify({
         title: round > 1 ? `Stampede Dispatched (Round ${round}: ${updated.tasks.length} workers)` : `Stampede Dispatched (${updated.tasks.length} workers)`,
@@ -807,13 +930,13 @@ export default class StampedeMod extends View {
         level: "success",
       });
     } finally {
-      this.dispatching = false;
+      this.dispatching.delete(runId);
       cx.notify();
     }
   }
 
-  async integrateBranches(cx) {
-    const activeRun = shared(RUN_KEY);
+  async integrateBranches(runId, cx) {
+    const activeRun = getRun(store, runId);
     if (!activeRun || !activeRun.tasks?.length || this.busy) return;
     this.busy = true;
     this.statusMsg = "Integrating verified worker branches onto stampede/integration…";
@@ -839,7 +962,8 @@ export default class StampedeMod extends View {
       }
 
       this.statusMsg = `✓ Integrated ${mergedCount}/${activeRun.tasks.length} worker branch(es) onto ${intBranch}.`;
-      setShared(RUN_KEY, { ...activeRun, phase: "integrated" });
+      const latest = getRun(store, runId) ?? activeRun;
+      putRun(store, { ...latest, phase: "integrated" });
       notify({
         title: "Stampede Integration Complete",
         body: this.statusMsg,
@@ -888,7 +1012,7 @@ export default class StampedeMod extends View {
     if (props()?.mode !== "dashboard") return;
     const now = Date.now();
     const seen = new Set();
-    for (const task of activeRun.tasks ?? []) {
+    for (const task of activeRun?.tasks ?? []) {
       const key = `${activeRun.id}:${task.id}`;
       seen.add(key);
       const live = this.findWorkerLiveStatus(activeRun, task);
@@ -926,13 +1050,13 @@ export default class StampedeMod extends View {
           folder: trustDialogFolder(dialog),
           excerpt: trustDialogExcerpt(dialog, 6),
         };
-        const latest = shared(RUN_KEY);
+        const latest = getRun(store, activeRun.id);
         const accepted = this.autoTrustCounts[key] ?? 0;
         const auto = shouldAutoTrust({
           enabled: (shared(SETUP_KEY) ?? {}).autoTrustWorktrees === true,
           dialog,
           task,
-          sameCheckout: Boolean(latest?.id === activeRun.id ? latest.sameCheckout : activeRun.sameCheckout),
+          sameCheckout: Boolean(latest ? latest.sameCheckout : activeRun.sameCheckout),
           userHome: home(),
           repoName: activeRun.repoName,
           acceptedCount: accepted,
@@ -1152,6 +1276,28 @@ export default class StampedeMod extends View {
 
   renderDashboard(t, activeRun) {
     const isPlanning = activeRun.phase === "planning" && !activeRun.dispatched;
+    const leaderName = activeRun.leaderTabName || (activeRun.adopt ? "adopted Leader pane" : "Leader");
+    const leaderTerm = isLivePhase(activeRun.phase) ? this.leaderTerminalOf(activeRun) : (activeRun.leaderTerminal ?? null);
+    const spaceName = spaces().find((s) => s.id === activeRun.spaceId)?.name ?? activeRun.spaceId ?? "?";
+    const lastRead = activeRun.lastRead;
+    const readText = lastRead?.at
+      ? `last read ${ago(lastRead.at)} (${lastRead.lines ?? 0} lines${lastRead.markerStatus && lastRead.markerStatus !== "none" ? `, marker ${lastRead.markerStatus}` : ""})`
+      : "not read yet";
+    const red = t.ansi1 ?? t.blocked;
+    const yellow = t.ansi3 ?? t.working;
+    const issue = activeRun.markerIssue;
+    const overlaps = Array.isArray(activeRun.scopeOverlaps) ? activeRun.scopeOverlaps : [];
+    const notice = (id, color, title, lines) =>
+      v_flex()
+        .id(id)
+        .p(8)
+        .gap(3)
+        .rounded(7)
+        .bg(t.raised)
+        .border(1)
+        .border_color(color)
+        .child(div().text_size(11.5).font_semibold().text_color(color).child(title))
+        .children(lines.filter(Boolean).map((line) => div().text_size(10.5).text_color(t.muted).truncate().child(line)));
     return v_flex()
       .id("stampede-dashboard")
       .size_full()
@@ -1166,8 +1312,10 @@ export default class StampedeMod extends View {
           .child(
             v_flex()
               .gap(2)
+              .min_w(0)
               .child(div().text_size(14.5).font_semibold().text_color(t.foreground).child("Stampede Live Coordinator"))
-              .child(div().text_size(11).text_color(t.muted).child(`${activeRun.repoName} · Leader: ${activeRun.leader} · Workers: ${activeRun.workers.join(", ")}`)),
+              .child(div().text_size(11).text_color(t.muted).truncate().child(`${activeRun.repoName} · space ${spaceName} · Leader ${activeRun.leader}${leaderTerm ? ` (${leaderTerm})` : ""} · Workers: ${(activeRun.workers ?? []).join(", ")}`))
+              .child(div().text_size(10.5).text_color(t.dim).truncate().child(`Run ${activeRun.id} · ${activeRun.phase} · ${readText}`)),
           )
           .child(
             div()
@@ -1184,6 +1332,22 @@ export default class StampedeMod extends View {
               .child("Configure…"),
           ),
       )
+      .when(!isLivePhase(activeRun.phase), (el) =>
+        el.child(div().text_size(11.5).text_color(t.muted).child(`This run has ended (${activeRun.phase}). Start a new one from Configure…`)),
+      )
+      .when(isLivePhase(activeRun.phase) && !leaderTerm, (el) =>
+        el.child(notice("stampede-leader-missing", red, "Leader not found (ambiguous or closed)", [
+          activeRun.leaderTerminal ? `Was ${activeRun.leaderTerminal}; it is no longer live.` : `No unique "${leaderName}" tab in space ${spaceName}.`,
+        ])),
+      )
+      .when(Boolean(issue), (el) =>
+        el.child(notice("stampede-marker-issue", issue?.notify ? red : yellow, issue?.message ?? "", [issue?.detail])),
+      )
+      .when(overlaps.length > 0, (el) =>
+        el.child(notice("stampede-overlaps", yellow, `write_scope overlaps (${overlaps.length}); dispatched anyway`,
+          overlaps.slice(0, 6).map((o) => `${o.a} ↔ ${o.b}: ${o.globA} / ${o.globB} (${o.reason})`)
+            .concat(overlaps.length > 6 ? [`…and ${overlaps.length - 6} more`] : []))),
+      )
       .when(isPlanning, (el) =>
         el.child(
           v_flex()
@@ -1198,13 +1362,13 @@ export default class StampedeMod extends View {
                 .gap(8)
                 .items_center()
                 .child(svg("mods/workspace-chrome/spinner.svg").size(13).text_color(t.working).spin(900))
-                .child(div().font_semibold().text_color(t.foreground).child(`Step 1: Planning with ${activeRun.leaderTabName}`)),
+                .child(div().font_semibold().text_color(t.foreground).child(`Step 1: Planning with ${leaderName}`)),
             )
             .child(
               div()
                 .text_size(11.5)
                 .text_color(t.muted)
-                .child(`Discuss your task in the "${activeRun.leaderTabName}" pane and reply to approve the plan. As soon as ${activeRun.leader} outputs ${activeRun.marker}, Stampede will automatically launch the parallel workers.`),
+                .child(`Discuss your task in the "${leaderName}" pane and reply to approve the plan. As soon as ${activeRun.leader} outputs ${activeRun.marker}, Stampede will automatically launch the parallel workers.`),
             ),
         ),
       )
@@ -1325,7 +1489,7 @@ export default class StampedeMod extends View {
                 .font_semibold()
                 .text_color(t.accent_foreground)
                 .cursor_pointer()
-                .on_click((_e, cx) => this.integrateBranches(cx))
+                .on_click((_e, cx) => this.integrateBranches(activeRun.id, cx))
                 .child("Integrate Verified Branches onto stampede/integration"),
             ),
           ),
@@ -1448,10 +1612,56 @@ export default class StampedeMod extends View {
       );
   }
 
+  /** Inline confirm in the start dialog when this space already has a planning/running run. */
+  renderReplaceConfirm(t) {
+    const pending = this.pendingStart;
+    const c = pending?.conflict ?? {};
+    const n = (c.tasks ?? []).length;
+    const button = (id, label, primary, onClick) =>
+      div()
+        .id(id)
+        .px(10)
+        .py(4)
+        .rounded(5)
+        .bg(primary ? t.accent : t.surface)
+        .text_size(11.5)
+        .font_semibold()
+        .text_color(primary ? t.accent_foreground : t.muted)
+        .cursor_pointer()
+        .hover((s) => (primary ? s.bg(t.solid).text_color(t.solid_foreground) : s.bg(t.hover).text_color(t.foreground)))
+        .on_click(onClick)
+        .child(label);
+    return h_flex()
+      .id("stampede-replace-confirm")
+      .p(10)
+      .gap(10)
+      .rounded(7)
+      .bg(t.raised)
+      .border(1)
+      .border_color(t.ansi3 ?? t.working)
+      .items_center()
+      .child(
+        v_flex()
+          .flex_1()
+          .min_w(0)
+          .gap(2)
+          .child(div().text_size(12).font_semibold().text_color(t.foreground).child("Replace the run in this space?"))
+          .child(
+            div()
+              .text_size(11)
+              .text_color(t.muted)
+              .truncate()
+              .child(`It is ${c.phase ?? "active"} with ${n} task${n === 1 ? "" : "s"} (run ${c.id ?? "?"}, ${c.repoName ?? "repo"}). Other spaces are not touched.`),
+          ),
+      )
+      .child(button("stampede-replace-cancel", "Cancel", false, (_e, cx) => this.cancelReplace(cx)))
+      .child(button("stampede-replace-ok", "Replace", true, (_e, cx) => this.confirmReplace(cx)));
+  }
+
   render() {
     const t = theme();
-    const activeRun = shared(RUN_KEY);
-    if (props()?.mode === "dashboard" && activeRun) {
+    const activeRun = props()?.mode === "dashboard" ? this.dashboardRun() : null;
+    if (activeRun) {
       return this.renderDashboard(t, activeRun);
     }
 
@@ -1605,11 +1815,27 @@ export default class StampedeMod extends View {
       )
       .when(Boolean(this.statusMsg), (el) => el.child(div().text_size(11.5).text_color(t.done).child(this.statusMsg)))
       .when(Boolean(this.error), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(this.error)))
+      .when(Boolean(this.pendingStart), (el) => el.child(this.renderReplaceConfirm(t)))
       .child(
         h_flex()
           .justify_between()
           .items_center()
-          .child(div().text_size(11).text_color(t.dim).child("Opens Leader tab + live Stampede dashboard on the right"))
+          .gap(8)
+          .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).truncate().child("Opens Leader tab + live Stampede dashboard on the right"))
+          .child(
+            div()
+              .id("stampede-adopt")
+              .px(10)
+              .py(7)
+              .rounded(7)
+              .bg(t.raised)
+              .text_size(12)
+              .text_color(t.muted)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .on_click((_e, cx) => this.adoptCurrentPane(cx))
+              .child("Adopt current pane as Leader"),
+          )
           .child(
             div()
               .id("stampede-start")
