@@ -37,6 +37,20 @@ export const HERDR_HARNESS_KINDS = [
 ] as const;
 export type HerdrHarnessKind = (typeof HERDR_HARNESS_KINDS)[number];
 
+/** User-facing harness names that map onto a Herdr `--kind` (mirrors argvForTask in the desktop mod). */
+export const HARNESS_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  antigravity: "agy",
+});
+
+/**
+ * Trim, lowercase and resolve aliases (e.g. `antigravity` → `agy`).
+ * Unknown or custom kinds are returned unchanged apart from trim/lowercase.
+ */
+export function normalizeHarnessKind(name: string): string {
+  const k = name.trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(HARNESS_ALIASES, k) ? HARNESS_ALIASES[k]! : k;
+}
+
 export interface HarnessCapabilities {
   id: string;
   installed: boolean;

@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline/promises";
 import { HerdrAdapter, type StartOutcome } from "./adapters/herdr.js";
 import { createGitAdapter, type GitAdapter } from "./adapters/git.js";
-import { HERDR_HARNESS_KINDS } from "./adapters/harnesses.js";
+import { HERDR_HARNESS_KINDS, normalizeHarnessKind } from "./adapters/harnesses.js";
 import { Store } from "./storage/store.js";
 import {
   initProject,
@@ -82,7 +82,7 @@ export function detectInstalledHarnesses(checkBin: (bin: string) => boolean = is
 }
 
 export function resolveByToken(token: string): string | null {
-  const trimmed = token.trim().toLowerCase();
+  const trimmed = normalizeHarnessKind(token);
   if (!trimmed) return null;
   const num = Number(trimmed);
   if (Number.isInteger(num) && num >= 1 && num <= HARNESS_CATALOG.length) {
@@ -326,10 +326,11 @@ export function validateLeaderPlan(payload: unknown, defaultHarness: string): Le
     const validationCommands = Array.isArray(rawCmds)
       ? rawCmds.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim())
       : undefined;
-    const harness =
+    const rawHarness =
       (typeof t.preferred_harness === "string" && t.preferred_harness.trim()) ||
       (typeof t.harness === "string" && t.harness.trim()) ||
-      defaultHarness;
+      "";
+    const harness = rawHarness ? normalizeHarnessKind(rawHarness) : defaultHarness;
     const title = typeof t.title === "string" && t.title.trim() ? t.title.trim() : undefined;
 
     tasks.push({

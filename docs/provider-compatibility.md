@@ -8,11 +8,13 @@ Stampede is **harness-agnostic**: `TaskContract.preferred_harness`, the schedule
 
 `claude`, `codex`, `agy`, `gemini`, `cursor`, `opencode`, `copilot`, `cline`, `amp`, `droid`, `kiro`, `devin`, `kimi`, `qwen`, `grok`, `hermes`, `kilo`, `qodercli`, `letta`, `maki`, `muse`, `omp`, `mastracode`, `pi`.
 
+**Aliases:** `antigravity` is accepted as an alias for `agy` everywhere a harness name is read (console Leader/Worker prompts, `--harness`, and a Leader plan's `preferred_harness` / `harness`). Harness names are trimmed and lowercased; unknown or custom kinds pass through unchanged. See `HARNESS_ALIASES` / `normalizeHarnessKind` in [`src/adapters/harnesses.ts`](../src/adapters/harnesses.ts).
+
 | Harness | Kind ID | Role Support | Subscription Auth | Startup Trust Dialog | Live Validation Status | Notes |
 |---|---|---|---|---|---|---|
 | **Claude Code** | `claude` | Leader / Worker | Existing CLI login (`claude`) | Numbered or unnumbered (`❯ No, exit` / `Yes, I trust this folder`) | Live-verified (Phase 0/1) | High unattended stability; recommended default when installed. |
 | **Codex CLI** | `codex` | Leader / Worker | Existing CLI login (`codex`) | Numbered menu (`1. Yes, proceed`) | Live-verified (Phase 0) | Can self-update on launch (`Please restart`) or show an update dialog; `HerdrAdapter.startAgent` handles fresh-name relaunch on restart prompts and fails safe (`not_ready`) on unparsed dialogs. |
-| **Antigravity CLI** | `agy` | Leader / Worker | Existing CLI login (`agy`) | Numbered menu | Live-verified (Phase 0) | Tested concurrently alongside `claude` in isolated worktrees. |
+| **Antigravity CLI** | `agy` | Leader / Worker | Existing CLI login (`agy`) | Numbered menu | Live-verified (Phase 0) | Tested concurrently alongside `claude` in isolated worktrees. `antigravity` is accepted as an alias for `agy`. |
 | **Other Herdr Harnesses** | `gemini`, `cursor`, `opencode`, `copilot`, `cline`, `amp`, `droid`, `kiro`, `devin`, etc. | Leader / Worker | Existing CLI login per harness | Parsed via `parseTrustDialog` (deny by default) | Supported via generic adapter | Probed automatically by `init` and `detectHarness()` when installed on `PATH` and wired via `herdr integration install <kind>`. |
 
 ## Authentication & Subscription Policy

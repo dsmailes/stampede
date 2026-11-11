@@ -81,13 +81,15 @@ Click **Start Coordinated Stampede →** (optionally typing your goal first):
 | `resume` | `resume [--repo <path>] [--run]` | Reconcile crashed/timed-out workers, recover completed commits, and resume scheduling. |
 | `stop` | `stop [--reason <text>]` | Fence active workers and cancel queued tasks while preserving all worktrees and branches. |
 
+Harness names are case-insensitive, and `antigravity` is accepted as an alias for the Herdr `agy` kind (in `--harness`, the console Leader/Worker prompts, and Leader plan `preferred_harness` values).
+
 ---
 
 ## Documentation
 
 - [`herdr-app/RECIPE.md`](herdr-app/RECIPE.md) — Herdr.app mod specification (`herdr.dev/mods` format).
 - [`docs/herdr-api-mapping.md`](docs/herdr-api-mapping.md) — Verified Herdr CLI schemas, error codes, and operational behavior.
-- [`docs/provider-compatibility.md`](docs/provider-compatibility.md) — Herdr harness compatibility matrix, rate-limit handling, and folder-trust behavior.
+- [`docs/provider-compatibility.md`](docs/provider-compatibility.md) — Herdr harness compatibility matrix (including harness aliases such as `antigravity` → `agy`), rate-limit handling, and folder-trust behavior.
 - [`skills/swarm-leader/SKILL.md`](skills/swarm-leader/SKILL.md) — Leader harness skill for conversational planning and orchestration.
 - [`templates/AGENTS.swarm.md`](templates/AGENTS.swarm.md) — Delimited project policy template for `AGENTS.md`.
 
