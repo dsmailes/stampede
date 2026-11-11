@@ -12,3 +12,5 @@ state/
 .env
 .gnosis/
 .tickets/
+# plan handoff files written by the Leader (not committed)
+.stampede/

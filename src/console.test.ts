@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -291,6 +291,50 @@ test("console: installHerdrAppMod copies GPUI mod, merges keys.json shortcut, an
     });
     assert.equal(res2.keysUpdated, false);
     assert.equal(res2.paletteUpdated, false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("console: installHerdrAppMod copies the mod folder recursively, skips .test.mjs, and removes stale files", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "stampede-herdr-mod-sync-"));
+  try {
+    const pluginRoot = join(tmp, "plugin");
+    const appHome = join(tmp, "app");
+    const srcMod = join(pluginRoot, "herdr-app", "mods", "stampede");
+    mkdirSync(join(srcMod, "lib", "nested"), { recursive: true });
+    writeFileSync(join(srcMod, "mod.json"), `{"name":"stampede"}`, "utf8");
+    writeFileSync(join(srcMod, "main.js"), "// main v1\n", "utf8");
+    writeFileSync(join(srcMod, "lib", "plan.js"), "export const plan = 1;\n", "utf8");
+    writeFileSync(join(srcMod, "lib", "plan.test.mjs"), "// test\n", "utf8");
+    writeFileSync(join(srcMod, "lib", "nested", "util.js"), "export const u = 1;\n", "utf8");
+    writeFileSync(join(srcMod, "root.test.mjs"), "// test\n", "utf8");
+
+    // Stale files from an older install.
+    const destMod = join(appHome, "mods", "stampede");
+    mkdirSync(join(destMod, "old-dir"), { recursive: true });
+    writeFileSync(join(destMod, "old-dir", "gone.js"), "// stale\n", "utf8");
+    writeFileSync(join(destMod, "stale.js"), "// stale\n", "utf8");
+    writeFileSync(join(destMod, "main.js"), "// main v0\n", "utf8");
+
+    const res = installHerdrAppMod({ appHome, pluginRoot, platform: "linux" });
+    assert.equal(res.modDir, destMod);
+    assert.equal(res.shortcut, "ctrl-shift-s");
+
+    assert.equal(readFileSync(join(destMod, "main.js"), "utf8"), "// main v1\n");
+    assert.ok(existsSync(join(destMod, "mod.json")));
+    assert.ok(existsSync(join(destMod, "lib", "plan.js")), "lib/ files are installed");
+    assert.ok(existsSync(join(destMod, "lib", "nested", "util.js")), "nested lib/ files are installed");
+    assert.equal(existsSync(join(destMod, "lib", "plan.test.mjs")), false, "test files are not installed");
+    assert.equal(existsSync(join(destMod, "root.test.mjs")), false, "test files are not installed");
+    assert.equal(existsSync(join(destMod, "stale.js")), false, "stale files are removed");
+    assert.equal(existsSync(join(destMod, "old-dir")), false, "stale directories are removed");
+
+    // A file removed from the source disappears on the next install.
+    rmSync(join(srcMod, "lib", "nested"), { recursive: true, force: true });
+    installHerdrAppMod({ appHome, pluginRoot, platform: "linux" });
+    assert.equal(existsSync(join(destMod, "lib", "nested")), false);
+    assert.ok(existsSync(join(destMod, "lib", "plan.js")));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

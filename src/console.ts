@@ -5,7 +5,7 @@
 // 4. Automatic parallel worktree execution (`runTasks`) + serial integration (`integrateTasks`).
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, readdirSync, rmSync, lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -883,6 +883,37 @@ export interface InstallHerdrAppModResult {
   shortcut: string;
 }
 
+/** Files in the source mod folder that are never installed (node:test files). */
+function isExcludedModFile(name: string): boolean {
+  return name.endsWith(".test.mjs");
+}
+
+/**
+ * Mirror `src` into `dest` recursively: copy every file except test files, and
+ * remove destination entries that no longer exist in the source (or are excluded).
+ */
+function syncModDir(src: string, dest: string): void {
+  mkdirSync(dest, { recursive: true });
+  const keep = new Set<string>();
+  for (const entry of readdirSync(src, { withFileTypes: true })) {
+    const from = join(src, entry.name);
+    const to = join(dest, entry.name);
+    const existing = lstatSync(to, { throwIfNoEntry: false });
+    if (entry.isDirectory()) {
+      if (existing && !existing.isDirectory()) rmSync(to, { force: true });
+      syncModDir(from, to);
+      keep.add(entry.name);
+    } else if (entry.isFile() && !isExcludedModFile(entry.name)) {
+      if (existing?.isDirectory()) rmSync(to, { recursive: true, force: true });
+      copyFileSync(from, to);
+      keep.add(entry.name);
+    }
+  }
+  for (const name of readdirSync(dest)) {
+    if (!keep.has(name)) rmSync(join(dest, name), { recursive: true, force: true });
+  }
+}
+
 export function installHerdrAppMod(opts: InstallHerdrAppModOptions = {}): InstallHerdrAppModResult {
   const appHome = opts.appHome ?? process.env.HERDR_APP_HOME ?? join(homedir(), ".config", "herdr-app");
   const defaultPluginRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -890,9 +921,7 @@ export function installHerdrAppMod(opts: InstallHerdrAppModOptions = {}): Instal
   const srcModDir = join(pluginRoot, "herdr-app", "mods", "stampede");
   const destModDir = join(appHome, "mods", "stampede");
 
-  mkdirSync(destModDir, { recursive: true });
-  copyFileSync(join(srcModDir, "mod.json"), join(destModDir, "mod.json"));
-  copyFileSync(join(srcModDir, "main.js"), join(destModDir, "main.js"));
+  syncModDir(srcModDir, destModDir);
 
   // Merge shortcut into keys.json without overwriting existing bindings.
   const keysPath = join(appHome, "keys.json");

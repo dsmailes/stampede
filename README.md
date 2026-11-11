@@ -34,6 +34,10 @@ npm run install:herdr
 
 `npm run install:herdr` compiles the project, installs [`herdr-app/mods/stampede/`](herdr-app/mods/stampede/) into `~/.config/herdr-app/mods/stampede/`, binds **`Cmd+Shift+S`** (`Ctrl+Shift+S` on Linux/Windows) in `~/.config/herdr-app/keys.json`, and adds **Start Stampede** to the Herdr command palette.
 
+The installer mirrors the whole `herdr-app/mods/stampede/` folder, including its `lib/` modules. It skips `*.test.mjs` files and removes files from an older install that no longer exist in the source.
+
+**Install / upgrade:** to upgrade, pull the latest changes, run `npm run install:herdr` again, then restart Herdr.app so it loads the new mod. If an older version left a single active run, it is migrated automatically into the per-space run list on first start.
+
 *(If you also use the legacy `herdr` terminal multiplexer, run `herdr plugin link "$(pwd)"`.)*
 
 ### 2. Open **Start Stampede** (`Cmd+Shift+S` or `Cmd+Shift+P` → **Start Stampede**)
@@ -59,6 +63,38 @@ Click **Start Coordinated Stampede →** (optionally typing your goal first):
 Codex, Antigravity and Claude Code ask for folder trust the first time they open a new worktree. The live coordinator panel shows a blocked worker's trust prompt inline with **Trust and continue** / **Quit** / **Open tab** buttons, and ambiguous prompts offer only **Open tab**. A desktop notification fires when a worker becomes blocked.
 
 There is an opt-in **Auto-trust Stampede worktrees** toggle in the setup dialog, off by default; it only accepts unambiguous prompts, only for worktrees under `~/.herdr/worktrees/<repo>/`, at most twice per task, and always notifies. Codex warns that trust applies to the whole repository root and is saved, so it usually prompts once per repo. Stampede symlinks the repo's `node_modules` into new worktrees (excluded via `.git/info/exclude`) so workers can run tests.
+
+---
+
+## Multiple Workspaces
+
+Stampede tracks one run per Herdr space, so you can run separate stampedes in several spaces at once.
+
+- Each space has at most one active run (planning or running).
+- If you start Stampede in a space that already has a live run, it asks before replacing it.
+- Starting, replacing or ending a run only affects its own space. Runs in other spaces are never touched.
+
+---
+
+## Plan Handoff by File
+
+Large plans are hard to pass inline: terminal wrapping and the agent's Markdown rendering can break the JSON (for example, by stripping backslashes). The Leader is asked to write the approved plan to a file and emit a short marker that points to it:
+
+1. Write the plan JSON to `.stampede/plan-<planId>.json` in the repository.
+2. Emit `STAMPEDE_PLAN_<token>: @.stampede/plan-<planId>.json`.
+
+The `@path` may be relative (resolved against the repository) or absolute. Stampede only reads plan files whose real path is inside the repository or inside `~/.herdr/`. It rejects `..` escapes, symlinks that point elsewhere, unparseable JSON and the reserved `EXAMPLE` plan. `.stampede/` is in `.gitignore`, so plan files are not committed.
+
+An inline marker still works if it fits on one screen (under about 40 lines) and contains no backslashes. If Stampede finds a marker it cannot parse, it reports it instead of silently ignoring it.
+
+### Isolation (`isolation` plan field)
+
+A plan may set an optional top-level `"isolation"` field. When present, it overrides the isolation mode chosen in the setup dialog:
+
+- `"worktrees"` (the default): each task runs in its own Git worktree and branch.
+- `"tabs"`: workers run as tabs in the same checkout.
+
+This field replaces the old detection based on request wording (such as "in this same checkout" or "do not commit"). Stampede no longer guesses isolation from task text.
 
 ---
 

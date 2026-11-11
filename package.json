@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test \"dist/**/*.test.js\"",
+    "test": "npm run build && node --test \"dist/**/*.test.js\" \"herdr-app/mods/stampede/**/*.test.mjs\"",
     "install:herdr": "npm run build && node dist/cli.js install"
   },
   "engines": {
