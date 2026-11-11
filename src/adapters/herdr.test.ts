@@ -90,9 +90,13 @@ test("parseTrustDialog: no marker or two markers => no keys, never defaults to o
 });
 
 test("parseTrustDialog: non-cursor markers and bad numbering are not accepted", () => {
-  assert.equal(parseTrustDialog("Trust?\n> 1. Yes, I trust\n  2. No, exit\n")?.selected, undefined);
+  assert.equal(parseTrustDialog("Trust?\n> 1. Yes, I trust\n  2. No, exit\n")?.selected, 0);
   assert.equal(parseTrustDialog("Trust?\n❯1. Yes, I trust\n  2. No, exit\n"), undefined);
   assert.equal(parseTrustDialog("Trust?\n❯ 2. Yes, I trust\n  3. No, exit\n"), undefined);
+});
+
+test("parseTrustDialog: quoted greater-than text without a menu is not a cursor", () => {
+  assert.equal(parseTrustDialog('Trust this folder?\n\nThe transcript included the line:\n> "Yes, I trust this folder"\n'), undefined);
 });
 
 test("parseTrustDialog: never picks a negative option; ambiguous/unknown => no keys", () => {
@@ -112,12 +116,6 @@ test("parseTrustDialog: fixture screens return the recorded parser results", asy
   for (const fixture of fixtures) {
     const expected = fixture.expect;
     const actual = parseTrustDialog(fixture.screen);
-    if (fixture.harness === "antigravity") {
-      await t.test(fixture.name, { todo: "parseTrustDialog cursor glyphs omit plain >; actual result recorded as undefined" }, () => {
-        assert.equal(actual, undefined);
-      });
-      continue;
-    }
     await t.test(fixture.name, () => {
       if (expected === null) {
         assert.equal(actual, undefined);
