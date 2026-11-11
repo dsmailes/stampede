@@ -5,7 +5,7 @@
 // 4. Automatic parallel worktree execution (`runTasks`) + serial integration (`integrateTasks`).
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, copyFileSync, readdirSync, rmSync, rmdirSync, lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -883,6 +883,83 @@ export interface InstallHerdrAppModResult {
   shortcut: string;
 }
 
+/** Files in the source mod folder that are never installed (node:test files). */
+function isExcludedModFile(name: string): boolean {
+  return name.endsWith(".test.mjs");
+}
+
+/** Name of the manifest the installer writes into the installed mod folder. */
+export const MOD_INSTALL_MANIFEST = ".stampede-install.json";
+
+/** Relative file paths (POSIX separators) under `root` that should be installed. */
+function listModFiles(root: string, rel = ""): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(join(root, rel), { withFileTypes: true })) {
+    const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      out.push(...listModFiles(root, relPath));
+    } else if (entry.isFile() && !isExcludedModFile(entry.name) && relPath !== MOD_INSTALL_MANIFEST) {
+      out.push(relPath);
+    }
+  }
+  return out;
+}
+
+/** A manifest entry is only trusted if it is a plain relative path inside the mod folder. */
+function isSafeManifestPath(p: unknown): p is string {
+  if (typeof p !== "string" || p.length === 0 || p.startsWith("/") || p.includes("\\")) return false;
+  return p.split("/").every((seg) => seg !== "" && seg !== "." && seg !== "..");
+}
+
+function readInstallManifest(dest: string): string[] {
+  const path = join(dest, MOD_INSTALL_MANIFEST);
+  if (!existsSync(path)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as { files?: unknown };
+    return Array.isArray(parsed.files) ? parsed.files.filter(isSafeManifestPath) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Install `src` into `dest` recursively (skipping test files) and record what was
+ * installed in a manifest. Only paths listed in the previous manifest that are no
+ * longer in the source are removed, plus directories that removal leaves empty.
+ * Files the installer never wrote (e.g. Herdr's own gpui-kit.d.ts / jsconfig.json)
+ * are never touched.
+ */
+function syncModDir(src: string, dest: string): void {
+  mkdirSync(dest, { recursive: true });
+  const files = listModFiles(src);
+  for (const rel of files) {
+    const to = join(dest, ...rel.split("/"));
+    mkdirSync(dirname(to), { recursive: true });
+    copyFileSync(join(src, ...rel.split("/")), to);
+  }
+
+  const current = new Set(files);
+  for (const rel of readInstallManifest(dest)) {
+    if (current.has(rel)) continue;
+    const segs = rel.split("/");
+    const target = join(dest, ...segs);
+    const st = lstatSync(target, { throwIfNoEntry: false });
+    if (st && !st.isDirectory()) rmSync(target, { force: true });
+    // Prune parent directories left empty, never above dest.
+    for (let i = segs.length - 1; i > 0; i--) {
+      const dir = join(dest, ...segs.slice(0, i));
+      if (!existsSync(dir) || readdirSync(dir).length > 0) break;
+      rmdirSync(dir);
+    }
+  }
+
+  writeFileSync(
+    join(dest, MOD_INSTALL_MANIFEST),
+    JSON.stringify({ version: 1, files: [...files].sort() }, null, 2) + "\n",
+    "utf8",
+  );
+}
+
 export function installHerdrAppMod(opts: InstallHerdrAppModOptions = {}): InstallHerdrAppModResult {
   const appHome = opts.appHome ?? process.env.HERDR_APP_HOME ?? join(homedir(), ".config", "herdr-app");
   const defaultPluginRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -890,9 +967,7 @@ export function installHerdrAppMod(opts: InstallHerdrAppModOptions = {}): Instal
   const srcModDir = join(pluginRoot, "herdr-app", "mods", "stampede");
   const destModDir = join(appHome, "mods", "stampede");
 
-  mkdirSync(destModDir, { recursive: true });
-  copyFileSync(join(srcModDir, "mod.json"), join(destModDir, "mod.json"));
-  copyFileSync(join(srcModDir, "main.js"), join(destModDir, "main.js"));
+  syncModDir(srcModDir, destModDir);
 
   // Merge shortcut into keys.json without overwriting existing bindings.
   const keysPath = join(appHome, "keys.json");
