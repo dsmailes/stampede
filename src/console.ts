@@ -249,15 +249,24 @@ export function extractPlanMarker(text: string, prefix: string): unknown | null 
     const fromBrace = afterPrefix.slice(braceStart);
 
     const direct = parseBalancedJson(fromBrace);
-    if (direct !== null) return direct;
+    if (direct !== null) {
+      if (direct && typeof direct === "object" && (direct as Record<string, unknown>).planId === "EXAMPLE") continue;
+      return direct;
+    }
 
     const joinedTight = cleanAndJoinFromBrace(fromBrace, false);
     const parsedTight = parseBalancedJson(joinedTight);
-    if (parsedTight !== null) return parsedTight;
+    if (parsedTight !== null) {
+      if (parsedTight && typeof parsedTight === "object" && (parsedTight as Record<string, unknown>).planId === "EXAMPLE") continue;
+      return parsedTight;
+    }
 
     const joinedSpaced = cleanAndJoinFromBrace(fromBrace, true);
     const parsedSpaced = parseBalancedJson(joinedSpaced);
-    if (parsedSpaced !== null) return parsedSpaced;
+    if (parsedSpaced !== null) {
+      if (parsedSpaced && typeof parsedSpaced === "object" && (parsedSpaced as Record<string, unknown>).planId === "EXAMPLE") continue;
+      return parsedSpaced;
+    }
   }
   return null;
 }
@@ -359,8 +368,9 @@ export function buildLeaderPrompt(opts: { leader: string; workers: string[]; mar
     `2. Inspect the repository in read-only mode as needed. Do NOT edit files directly from this Leader tab — workers will execute in isolated git worktrees.`,
     `3. Propose a clear parallel task breakdown where independent tasks have **disjoint \`write_scope\` globs** (no two parallel tasks may touch the same file) and assign each task a \`preferred_harness\` from [${workerList}].`,
     `4. Ask the user to confirm or adjust the plan. Do NOT emit the final marker until the user explicitly approves the plan.`,
+    `Never use the reserved planId "EXAMPLE" in a real plan.`,
     `5. Once the user approves, output the handoff marker at the very end of your message on a single line with valid JSON (include a unique planId like "round-1"):`,
-    `${opts.marker} {"planId":"round-1","title":"Short summary","approvedByUser":true,"tasks":[{"id":"task-1","title":"Task 1","request":"Detailed instructions for worker 1","write_scope":["src/foo/**"],"depends_on":[],"preferred_harness":"${opts.workers[0] ?? opts.leader}"}]}`,
+    `${opts.marker} {"planId":"EXAMPLE","title":"Short summary","approvedByUser":true,"tasks":[{"id":"example-task","title":"Task 1","request":"Detailed instructions for worker 1","write_scope":["src/foo/**"],"depends_on":[],"preferred_harness":"${opts.workers[0] ?? opts.leader}"}]}`,
     ``,
     `6. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
     `   - Stampede will automatically launch worker terminals named "<task-id> (<harness>)".`,

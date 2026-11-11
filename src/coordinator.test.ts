@@ -55,6 +55,12 @@ test("plan: dry-run persists nothing; real plan persists proposed->ready", () =>
   assert.deepEqual(store.listEvents("p").map((e) => e.to_state), ["proposed", "ready"]);
 });
 
+test("plan: normalizes per-task harness alias", () => {
+  const store = new Store(":memory:");
+  planTask(store, { request: "x", writeScope: ["src/**"], id: "agy-task", harness: "antigravity" }, "codex");
+  assert.equal(store.getTask("agy-task")!.contract.preferred_harness, "agy");
+});
+
 test("plan: rejects whole-repo scope", () => {
   assert.throws(() => planTask(new Store(":memory:"), { request: "x", writeScope: ["**"] }, "codex"), /invalid task contract/);
 });

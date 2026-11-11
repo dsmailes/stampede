@@ -1,0 +1,32 @@
+[
+  {
+    "name": "Codex folder trust",
+    "harness": "codex",
+    "screen": "Folder access\n/worktree/project\nTrusting applies to the repository root.\nTrust this folder?\n\n› 1. Trust and continue\n  2. Quit",
+    "expect": { "trustOption": 0, "selected": 0, "acceptKeys": ["enter"] }
+  },
+  {
+    "name": "Antigravity project trust",
+    "harness": "antigravity",
+    "screen": "Accessing workspace\n/worktree/project\nDo you trust the contents of this project?\n\n> Yes, I trust this folder\n  No, exit",
+    "expect": { "trustOption": 0, "selected": null, "acceptKeys": null }
+  },
+  {
+    "name": "Claude Code file trust",
+    "harness": "claude",
+    "screen": "Do you trust the files in this folder?\n\n❯ 1. Yes, proceed\n  2. No, exit",
+    "expect": { "trustOption": 0, "selected": 0, "acceptKeys": ["enter"] }
+  },
+  {
+    "name": "Ambiguous trust choices",
+    "harness": "claude",
+    "screen": "Do you trust this folder?\n\n❯ 1. Trust for this session\n  2. Continue without trust\n  3. No, exit",
+    "expect": { "trustOption": null, "selected": 0, "acceptKeys": null }
+  },
+  {
+    "name": "Non-trust screen",
+    "harness": "codex",
+    "screen": "$ npm run build\nBuild completed successfully.\n",
+    "expect": null
+  }
+]

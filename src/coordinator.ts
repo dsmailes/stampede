@@ -9,7 +9,7 @@ import { validate, type TaskContract } from "./storage/contract.js";
 import type { Store, TaskRecord, HarnessHealthRecord } from "./storage/store.js";
 import { validateDag, topologicalOrder, unsatisfiedDeps } from "./task-graph.js";
 import { scheduleReady, DEFAULT_MAX_CONCURRENCY, type ScheduledLease, type SchedulerOptions } from "./scheduler.js";
-import { detectRateLimitSignal, computeBackoffCooldownMs } from "./adapters/harnesses.js";
+import { detectRateLimitSignal, computeBackoffCooldownMs, normalizeHarnessKind } from "./adapters/harnesses.js";
 
 export const SHARED_RULES = [
   "You are a worker in an isolated git worktree on your own branch.",
@@ -52,7 +52,7 @@ export function buildContract(p: PlanInput, harness: string): TaskContract {
       "Only files within write_scope are modified",
     ],
     validation_commands: p.validationCommands ?? [],
-    preferred_harness: p.harness ?? harness,
+    preferred_harness: normalizeHarnessKind(p.harness ?? harness),
     required_skills: p.requiredSkills ?? [],
     risk: p.risk ?? "low",
   };
