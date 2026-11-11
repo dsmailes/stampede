@@ -296,25 +296,26 @@ test("console: installHerdrAppMod copies GPUI mod, merges keys.json shortcut, an
   }
 });
 
-test("console: installHerdrAppMod copies the mod folder recursively, skips .test.mjs, and removes stale files", () => {
+function makeModSource(pluginRoot: string): string {
+  const srcMod = join(pluginRoot, "herdr-app", "mods", "stampede");
+  mkdirSync(join(srcMod, "lib", "nested"), { recursive: true });
+  writeFileSync(join(srcMod, "mod.json"), `{"name":"stampede"}`, "utf8");
+  writeFileSync(join(srcMod, "main.js"), "// main v1\n", "utf8");
+  writeFileSync(join(srcMod, "lib", "plan.js"), "export const plan = 1;\n", "utf8");
+  writeFileSync(join(srcMod, "lib", "plan.test.mjs"), "// test\n", "utf8");
+  writeFileSync(join(srcMod, "lib", "nested", "util.js"), "export const u = 1;\n", "utf8");
+  writeFileSync(join(srcMod, "root.test.mjs"), "// test\n", "utf8");
+  return srcMod;
+}
+
+test("console: installHerdrAppMod copies the mod folder recursively, skips .test.mjs, and writes a manifest", () => {
   const tmp = mkdtempSync(join(tmpdir(), "stampede-herdr-mod-sync-"));
   try {
     const pluginRoot = join(tmp, "plugin");
     const appHome = join(tmp, "app");
-    const srcMod = join(pluginRoot, "herdr-app", "mods", "stampede");
-    mkdirSync(join(srcMod, "lib", "nested"), { recursive: true });
-    writeFileSync(join(srcMod, "mod.json"), `{"name":"stampede"}`, "utf8");
-    writeFileSync(join(srcMod, "main.js"), "// main v1\n", "utf8");
-    writeFileSync(join(srcMod, "lib", "plan.js"), "export const plan = 1;\n", "utf8");
-    writeFileSync(join(srcMod, "lib", "plan.test.mjs"), "// test\n", "utf8");
-    writeFileSync(join(srcMod, "lib", "nested", "util.js"), "export const u = 1;\n", "utf8");
-    writeFileSync(join(srcMod, "root.test.mjs"), "// test\n", "utf8");
-
-    // Stale files from an older install.
+    makeModSource(pluginRoot);
     const destMod = join(appHome, "mods", "stampede");
-    mkdirSync(join(destMod, "old-dir"), { recursive: true });
-    writeFileSync(join(destMod, "old-dir", "gone.js"), "// stale\n", "utf8");
-    writeFileSync(join(destMod, "stale.js"), "// stale\n", "utf8");
+    mkdirSync(destMod, { recursive: true });
     writeFileSync(join(destMod, "main.js"), "// main v0\n", "utf8");
 
     const res = installHerdrAppMod({ appHome, pluginRoot, platform: "linux" });
@@ -327,14 +328,67 @@ test("console: installHerdrAppMod copies the mod folder recursively, skips .test
     assert.ok(existsSync(join(destMod, "lib", "nested", "util.js")), "nested lib/ files are installed");
     assert.equal(existsSync(join(destMod, "lib", "plan.test.mjs")), false, "test files are not installed");
     assert.equal(existsSync(join(destMod, "root.test.mjs")), false, "test files are not installed");
-    assert.equal(existsSync(join(destMod, "stale.js")), false, "stale files are removed");
-    assert.equal(existsSync(join(destMod, "old-dir")), false, "stale directories are removed");
 
-    // A file removed from the source disappears on the next install.
-    rmSync(join(srcMod, "lib", "nested"), { recursive: true, force: true });
+    const manifest = JSON.parse(readFileSync(join(destMod, ".stampede-install.json"), "utf8")) as { files: string[] };
+    assert.deepEqual(manifest.files, ["lib/nested/util.js", "lib/plan.js", "main.js", "mod.json"]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("console: installHerdrAppMod never deletes unlisted files and deletes nothing without a previous manifest", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "stampede-herdr-mod-foreign-"));
+  try {
+    const pluginRoot = join(tmp, "plugin");
+    const appHome = join(tmp, "app");
+    makeModSource(pluginRoot);
+    const destMod = join(appHome, "mods", "stampede");
+    mkdirSync(join(destMod, "old-dir"), { recursive: true });
+    // Files Herdr writes itself, plus leftovers from a pre-manifest install.
+    writeFileSync(join(destMod, "gpui-kit.d.ts"), "// herdr types\n", "utf8");
+    writeFileSync(join(destMod, "jsconfig.json"), "{}\n", "utf8");
+    writeFileSync(join(destMod, "stale.js"), "// pre-manifest leftover\n", "utf8");
+    writeFileSync(join(destMod, "old-dir", "gone.js"), "// pre-manifest leftover\n", "utf8");
+
     installHerdrAppMod({ appHome, pluginRoot, platform: "linux" });
-    assert.equal(existsSync(join(destMod, "lib", "nested")), false);
-    assert.ok(existsSync(join(destMod, "lib", "plan.js")));
+    installHerdrAppMod({ appHome, pluginRoot, platform: "linux" });
+
+    for (const rel of ["gpui-kit.d.ts", "jsconfig.json", "stale.js", join("old-dir", "gone.js")]) {
+      assert.ok(existsSync(join(destMod, rel)), `${rel} survives reinstall`);
+    }
+    assert.equal(readFileSync(join(destMod, "gpui-kit.d.ts"), "utf8"), "// herdr types\n");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("console: installHerdrAppMod removes files dropped from the source and prunes emptied directories", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "stampede-herdr-mod-stale-"));
+  try {
+    const pluginRoot = join(tmp, "plugin");
+    const appHome = join(tmp, "app");
+    const srcMod = makeModSource(pluginRoot);
+    const destMod = join(appHome, "mods", "stampede");
+
+    installHerdrAppMod({ appHome, pluginRoot, platform: "linux" });
+    assert.ok(existsSync(join(destMod, "lib", "nested", "util.js")));
+    writeFileSync(join(destMod, "gpui-kit.d.ts"), "// herdr types\n", "utf8");
+    // A foreign file inside a directory that the installer also uses.
+    writeFileSync(join(destMod, "lib", "notes.txt"), "user file\n", "utf8");
+
+    rmSync(join(srcMod, "lib", "nested"), { recursive: true, force: true });
+    rmSync(join(srcMod, "lib", "plan.js"));
+    installHerdrAppMod({ appHome, pluginRoot, platform: "linux" });
+
+    assert.equal(existsSync(join(destMod, "lib", "nested")), false, "emptied directory is pruned");
+    assert.equal(existsSync(join(destMod, "lib", "plan.js")), false, "file removed from source is deleted");
+    assert.ok(existsSync(join(destMod, "lib", "notes.txt")), "unlisted file in a shared directory survives");
+    assert.ok(existsSync(join(destMod, "gpui-kit.d.ts")), "foreign file survives reinstall");
+    assert.ok(existsSync(join(destMod, "main.js")));
+    assert.equal(existsSync(join(destMod, "lib", "plan.test.mjs")), false, "test files are never installed");
+
+    const manifest = JSON.parse(readFileSync(join(destMod, ".stampede-install.json"), "utf8")) as { files: string[] };
+    assert.deepEqual(manifest.files, ["main.js", "mod.json"]);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

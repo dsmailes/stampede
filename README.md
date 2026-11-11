@@ -34,7 +34,7 @@ npm run install:herdr
 
 `npm run install:herdr` compiles the project, installs [`herdr-app/mods/stampede/`](herdr-app/mods/stampede/) into `~/.config/herdr-app/mods/stampede/`, binds **`Cmd+Shift+S`** (`Ctrl+Shift+S` on Linux/Windows) in `~/.config/herdr-app/keys.json`, and adds **Start Stampede** to the Herdr command palette.
 
-The installer mirrors the whole `herdr-app/mods/stampede/` folder, including its `lib/` modules. It skips `*.test.mjs` files and removes files from an older install that no longer exist in the source.
+The installer mirrors the whole `herdr-app/mods/stampede/` folder, including its `lib/` modules. It skips `*.test.mjs` files and records the installed paths in `.stampede-install.json` inside the installed folder. On the next install, it removes only files listed in that manifest that are no longer in the source, plus any directories that leaves empty. Files Herdr writes into the folder itself (such as `gpui-kit.d.ts` and `jsconfig.json`) are never deleted.
 
 **Install / upgrade:** to upgrade, pull the latest changes, run `npm run install:herdr` again, then restart Herdr.app so it loads the new mod. If an older version left a single active run, it is migrated automatically into the per-space run list on first start.
 
