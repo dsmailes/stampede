@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { HerdrAdapter } from "./adapters/herdr.js";
 import { createGitAdapter } from "./adapters/git.js";
-import { HERDR_HARNESS_KINDS } from "./adapters/harnesses.js";
+import { HERDR_HARNESS_KINDS, normalizeHarnessKind } from "./adapters/harnesses.js";
 import { Store } from "./storage/store.js";
 import type { TaskContract } from "./storage/contract.js";
 import {
@@ -140,7 +140,8 @@ async function main(): Promise<number> {
     }
     case "plan": {
       const specArg = str(opts.spec) ?? process.env.STAMPEDE_SPEC;
-      const harness = str(opts.harness) ?? detectHarness();
+      const harnessOpt = str(opts.harness);
+      const harness = harnessOpt?.trim() ? normalizeHarnessKind(harnessOpt) : detectHarness();
       const dry = opts["dry-run"] === true;
       const store = dry ? undefined : new Store();
       try {
