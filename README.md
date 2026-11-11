@@ -6,6 +6,19 @@ It includes both:
 - **A native Herdr.app GPUI mod** ([`herdr-app/mods/stampede/`](herdr-app/mods/stampede/)) for the Herdr desktop app (`~/.config/herdr-app` + `herdr-core` / `hc`).
 - **A full CLI & Herdr TUI plugin** ([`src/cli.ts`](src/cli.ts), [`herdr-plugin.toml`](herdr-plugin.toml)) backed by SQLite task leases, DAG verification, crash recovery, and rate-limit failover.
 
+## About
+
+Stampede accelerates software engineering workflows by coordinating fleets of AI coding agents working in parallel on the same codebase without collisions or state pollution.
+
+Instead of locking developers into a single model, vendor, or agent CLI, Stampede leverages [Herdr](https://herdr.dev)'s multi-harness terminal platform to let teams combine any supported agent harness (`claude`, `codex`, `gemini`, `opencode`, `cursor`, `aider`, and more) into an orchestrated workflow:
+
+- **Leader–Worker Architecture**: A designated Leader agent analyzes the repository, gathers project requirements, and formulates a structured execution plan with non-overlapping `write_scope` globs across parallel workers.
+- **Git Worktree Isolation**: Each worker runs inside an isolated Git worktree (`~/.herdr/worktrees/<repo>/stampede-<task-id>`) on its own task branch. Workers can edit, test, and commit concurrently without stepping on each other's files.
+- **Deterministic Ground Truth**: Tasks transition based on actual Git commits and test runs rather than LLM self-reporting. Merges are validated and sequenced onto a unified integration branch (`stampede/integration`) with clear audit trails.
+- **Dual Runtime**:
+  - **Herdr.app GPUI Mod**: A desktop UI with coordinator setup dialogs, space organization, and live status monitors for running tasks.
+  - **Headless CLI / TUI Plugin**: Terminal-driven multi-agent orchestration backed by SQLite task leases, DAG verification, crash recovery, and rate-limit failover.
+
 ---
 
 ## Getting Started in Herdr.app (3 Steps)

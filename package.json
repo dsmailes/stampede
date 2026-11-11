@@ -2,7 +2,7 @@
   "name": "stampede",
   "version": "0.1.0",
   "private": true,
-  "description": "Stampede Herdr plugin",
+  "description": "Multi-harness parallel AI coding coordinator and orchestration mod for Herdr",
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
