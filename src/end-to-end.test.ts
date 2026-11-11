@@ -17,7 +17,7 @@ import { Store } from "./storage/store.js";
 import { createGitAdapter } from "./adapters/git.js";
 import type { HerdrAdapter } from "./adapters/herdr.js";
 
-test("P6 initProject: proposes changes by default without writing; --apply appends without overwriting existing AGENTS.md or CLAUDE.md", async () => {
+test("initProject: proposes changes by default without writing; --apply appends without overwriting existing AGENTS.md or CLAUDE.md", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "stampede-init-"));
   try {
     writeFileSync(join(tmp, "AGENTS.md"), "# Existing Project Rules\n\nAlways run linter.\n", "utf8");
@@ -55,7 +55,7 @@ test("P6 initProject: proposes changes by default without writing; --apply appen
   }
 });
 
-test("P6 exit-gate end-to-end flow: initialise -> preview & approve plan -> execute two workers -> inspect status -> obtain validated integration branch", async () => {
+test("exit-gate end-to-end flow: initialise -> preview & approve plan -> execute two workers -> inspect status -> obtain validated integration branch", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "stampede-p6-e2e-"));
   try {
     const repoDir = join(tmp, "repo");
