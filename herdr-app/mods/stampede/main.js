@@ -82,6 +82,30 @@ function parseBalancedJson(slice) {
   return null;
 }
 
+/**
+ * Scan JSON-ish text honoring backslash escapes inside strings.
+ * Returns whether the text ends inside a string and where that string's opening quote is.
+ */
+function jsonStringState(s) {
+  let inString = false;
+  let escaped = false;
+  let openAt = -1;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      openAt = i;
+    }
+  }
+  return { inString, openAt, escaped };
+}
+
 function smartJoinWrappedJson(fromBrace) {
   const lines = fromBrace
     .split(/\r?\n/)
@@ -95,6 +119,15 @@ function smartJoinWrappedJson(fromBrace) {
     }
     const prev = out[out.length - 1];
     const next = part[0];
+    const state = jsonStringState(out);
+    if (state.inString) {
+      // Inside a string value (escaped quotes like \"planId\" do not end it): nothing is structural.
+      // A wrapped space-separated prose value gets its word break back; a long token is glued.
+      const afterOpen = out.slice(state.openAt + 1);
+      const inSpacedProse = afterOpen.includes(" ") && !state.escaped && next !== '"';
+      out += inSpacedProse ? ` ${part}` : part;
+      continue;
+    }
     const lastQuote = out.lastIndexOf('"');
     const afterQuote = lastQuote >= 0 ? out.slice(lastQuote + 1) : "";
     const inSpacedProse = afterQuote.includes(" ");
@@ -127,12 +160,192 @@ function extractPlanMarker(text, prefix) {
     const brace = after.indexOf("{");
     if (brace === -1) continue;
     const fromBrace = after.slice(brace);
-    const direct = parseBalancedJson(fromBrace);
-    if (direct) return direct;
-    const smart = parseBalancedJson(smartJoinWrappedJson(fromBrace));
-    if (smart) return smart;
+    const parsed =
+      parseBalancedJson(fromBrace) ??
+      parseBalancedJson(smartJoinWrappedJson(fromBrace)) ??
+      parseBalancedJson(stripWrapsInStrings(fromBrace));
+    if (!parsed) continue;
+    // The Leader prompt's format example (planId EXAMPLE) is echoed on screen; never treat it as a plan.
+    if (isExamplePlan(parsed)) continue;
+    return parsed;
   }
   return null;
+}
+
+const WRAP_BORDER = /[│┃▏▕┆╎]/;
+
+/**
+ * Fallback for terminal-wrapped markers: inside string values, drop each newline plus the
+ * following indentation/border characters (the terminal inserted them, the JSON did not).
+ * Outside strings, keep the newline but drop leading border/bullet characters, which are never valid JSON.
+ */
+function stripWrapsInStrings(src) {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === "\r" || ch === "\n") {
+      // Trailing border on the wrapped line (e.g. "text │").
+      out = out.replace(/\s*[│┃▏▕┆╎]+\s*$/, "");
+      if (inString) {
+        while (i + 1 < src.length && (/\s/.test(src[i + 1]) || WRAP_BORDER.test(src[i + 1]))) i++;
+        continue; // a pending backslash escape stays pending across the wrap
+      }
+      out += "\n";
+      while (i + 1 < src.length && /[\s│┃▏▕┆╎•*>]/.test(src[i + 1])) i++;
+      continue;
+    }
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') {
+      inString = true;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+const EXAMPLE_PLAN_ID = "EXAMPLE";
+
+function isExamplePlan(plan) {
+  return typeof plan?.planId === "string" && plan.planId.trim().toUpperCase() === EXAMPLE_PLAN_ID;
+}
+
+// ---------- folder-trust dialog parsing ----------
+// Plain-JS port of parseTrustDialog in src/adapters/herdr.ts (keep the two in sync).
+// src/fixtures/trust-dialogs.json is the shared test input for both parsers.
+// Differences: also accepts a plain ">" cursor (Antigravity), and returns optionsStart
+// (line index of the first option) so the UI can show the dialog text above the options.
+
+const TRUST_NEGATIVE = /\b(no|exit|quit|cancel|don'?t|do not|deny|reject)\b/i;
+const TRUST_POSITIVE = /\b(trust|proceed|continue)\b/i;
+const TRUST_NUMBERED = /^\s*(?:([❯›▶→>])\s+)?(\d+)[.)]\s+(.+?)\s*$/;
+const TRUST_GATE = /trust|safety check|do you want to (work|proceed)/i;
+
+/** Unnumbered menus: exactly one cursor-marked line; options are the contiguous non-blank block around it. */
+function parseUnnumberedTrustOptions(lines) {
+  const markedIdx = [];
+  lines.forEach((l, i) => {
+    if (/^\s*[❯›▶→>]\s+\S/.test(l)) markedIdx.push(i);
+  });
+  if (markedIdx.length !== 1) return undefined;
+  let a = markedIdx[0];
+  let b = a;
+  while (a > 0 && lines[a - 1].trim() !== "") a--;
+  while (b < lines.length - 1 && lines[b + 1].trim() !== "") b++;
+  const rows = lines.slice(a, b + 1).map((l, i) => ({
+    num: i + 1,
+    label: l.replace(/^\s*[❯›▶→>]?\s*/, "").trim(),
+    marked: /^\s*[❯›▶→>]\s/.test(l),
+  }));
+  return { rows, start: a };
+}
+
+/**
+ * Parse a folder-trust dialog from visible pane text; undefined if none.
+ * Only the LAST block of consecutive numbered lines (numbered exactly 1..n) counts. Exactly one
+ * cursor marker is required, otherwise selected/acceptKeys stay undefined (never guessed).
+ */
+function parseTrustDialog(text) {
+  if (!text || !TRUST_GATE.test(text)) return undefined;
+  const lines = text.split(/\r?\n/);
+  let block = [];
+  let blockStart = -1;
+  let last = [];
+  let lastStart = -1;
+  let anyNumbered = false;
+  lines.forEach((line, i) => {
+    const m = TRUST_NUMBERED.exec(line);
+    if (m) {
+      anyNumbered = true;
+      if (block.length === 0) blockStart = i;
+      block.push({ num: Number(m[2]), label: m[3], marked: !!m[1] });
+      last = block;
+      lastStart = blockStart;
+    } else block = [];
+  });
+  if (last.length < 2 || last.some((r, i) => r.num !== i + 1)) {
+    // A malformed numbered menu is never reinterpreted as an unnumbered one.
+    if (anyNumbered) return undefined;
+    const un = parseUnnumberedTrustOptions(lines);
+    if (!un || un.rows.length < 2) return undefined;
+    last = un.rows;
+    lastStart = un.start;
+  }
+  const options = last.map((r, i) => ({ index: i, label: r.label }));
+  const marked = [];
+  last.forEach((r, i) => {
+    if (r.marked) marked.push(i);
+  });
+  const selected = marked.length === 1 ? marked[0] : undefined;
+  const trusting = options.filter((o) => TRUST_POSITIVE.test(o.label) && !TRUST_NEGATIVE.test(o.label));
+  const trustOption = trusting.length === 1 ? trusting[0].index : undefined;
+  let acceptKeys;
+  if (trustOption !== undefined && selected !== undefined && trustOption >= selected) {
+    acceptKeys = [...Array(trustOption - selected).fill("down"), "enter"];
+  }
+  return { text, options, selected, trustOption, acceptKeys, optionsStart: lastStart };
+}
+
+function cleanScreenLine(l) {
+  return l.replace(/^[\s│┃▏▕┆╎╭╮╰╯─]+/, "").replace(/[\s│┃▏▕┆╎╭╮╰╯─]+$/, "");
+}
+
+/** Up to `max` non-blank lines of dialog text directly above the options. */
+function trustDialogExcerpt(dialog, max = 6) {
+  if (!dialog) return [];
+  const lines = dialog.text.split(/\r?\n/).slice(0, Math.max(0, dialog.optionsStart));
+  const out = [];
+  for (let i = lines.length - 1; i >= 0 && out.length < max; i--) {
+    const c = cleanScreenLine(lines[i]);
+    if (c) out.unshift(c);
+  }
+  return out;
+}
+
+/** The folder path shown in the dialog (nearest path-looking token above the options), or null. */
+function trustDialogFolder(dialog) {
+  if (!dialog) return null;
+  const lines = dialog.text.split(/\r?\n/).slice(0, Math.max(0, dialog.optionsStart));
+  for (let i = lines.length - 1; i >= 0 && i >= lines.length - 15; i--) {
+    const m = /(?:^|[\s(:'"`])((?:~|\/)[^\s│┃'"`()]+)/.exec(cleanScreenLine(lines[i]));
+    const p = m ? m[1].replace(/[.,:;?!]+$/, "") : "";
+    if (p.length > 1 && p.includes("/")) return p;
+  }
+  return null;
+}
+
+const MAX_AUTO_TRUSTS_PER_TASK = 2;
+/** Minimum gap between screen reads of one blocked worker. */
+const TRUST_READ_INTERVAL_MS = 4000;
+
+/** All conditions for auto-accepting a trust dialog; any doubt means no. */
+function shouldAutoTrust({ enabled, dialog, task, sameCheckout, userHome, repoName, acceptedCount }) {
+  if (enabled !== true) return false;
+  if (!dialog || !Array.isArray(dialog.acceptKeys) || dialog.acceptKeys.length === 0) return false;
+  if (sameCheckout) return false;
+  if (!userHome || !repoName) return false;
+  const wt = typeof task?.worktree === "string" ? task.worktree : "";
+  if (!wt || wt.split("/").includes("..")) return false;
+  const prefix = `${userHome.replace(/\/+$/, "")}/.herdr/worktrees/${repoName}/`;
+  if (!wt.startsWith(prefix) || wt.length <= prefix.length) return false;
+  return (acceptedCount ?? 0) < MAX_AUTO_TRUSTS_PER_TASK;
+}
+
+/** sh script: append /node_modules to $1 (info/exclude) only if missing, fixing a missing final newline. */
+const ENSURE_EXCLUDE_SH =
+  'f="$1"; mkdir -p "$(dirname "$f")" || exit 1; ' +
+  'grep -qxF /node_modules "$f" 2>/dev/null && exit 0; ' +
+  'if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then printf "\\n" >> "$f"; fi; ' +
+  'printf "/node_modules\\n" >> "$f"';
+
+function warn(...args) {
+  try {
+    globalThis.console?.warn?.("[stampede]", ...args);
+  } catch {}
 }
 
 function canonicalPlanId(plan) {
@@ -162,8 +375,8 @@ function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
     `1. Inspect the repository in read-only mode (do not edit files in this Leader tab).`,
     `2. Propose a parallel task breakdown where independent tasks have disjoint write_scope globs and assign each task a preferred_harness from [${wList}].`,
     `3. Ask the user to confirm or adjust the plan. Do NOT emit the handoff marker until the user explicitly approves.`,
-    `4. Once the user approves, output the handoff marker on a single line at the very end of your reply (include an optional unique planId like "round-1"):`,
-    `${marker} {"planId":"round-1","title":"Short summary","approvedByUser":true,"tasks":[{"id":"task-1","title":"Task 1","request":"Detailed instructions for worker 1","write_scope":["src/foo/**"],"preferred_harness":"${workerKeys[0] ?? leaderKey}"}]}`,
+    `4. Once the user approves, output the handoff marker on a single line at the very end of your reply, with a unique planId such as "round-1". The line below only shows the FORMAT: never use planId "${EXAMPLE_PLAN_ID}" or task id "example-task" (Stampede ignores any plan with planId ${EXAMPLE_PLAN_ID}):`,
+    `${marker} {"planId":"${EXAMPLE_PLAN_ID}","title":"Short summary","approvedByUser":true,"tasks":[{"id":"example-task","title":"Example task","request":"Detailed instructions for the worker","write_scope":["src/foo/**"],"preferred_harness":"${workerKeys[0] ?? leaderKey}"}]}`,
     ``,
     `5. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
     `   - Stampede will automatically launch worker terminals named "<task-id> (<harness>)".`,
@@ -238,6 +451,12 @@ export default class StampedeMod extends View {
     this.leader = typeof saved.leader === "string" ? saved.leader : "claude";
     this.workers = Array.isArray(saved.workers) && saved.workers.length ? [...saved.workers] : ["claude", "codex"];
     this.isolation = saved.isolation === "tabs" ? "tabs" : "worktrees";
+    this.autoTrustWorktrees = saved.autoTrustWorktrees === true;
+
+    // Blocked-worker tracking (dashboard only), keyed by `${runId}:${taskId}`.
+    this.trustCache = {}; // { at, pending, terminal, dialog, folder, excerpt }
+    this.blockState = {}; // { notified }
+    this.autoTrustCounts = {};
 
     this.goalText = "";
     this.goalInput = InputState.new({
@@ -286,7 +505,12 @@ export default class StampedeMod extends View {
   }
 
   saveSetup() {
-    setShared(SETUP_KEY, { leader: this.leader, workers: this.workers, isolation: this.isolation });
+    setShared(SETUP_KEY, {
+      leader: this.leader,
+      workers: this.workers,
+      isolation: this.isolation,
+      autoTrustWorktrees: this.autoTrustWorktrees === true,
+    });
   }
 
   selectLeader(key, cx) {
@@ -303,6 +527,12 @@ export default class StampedeMod extends View {
     } else {
       this.workers = [...this.workers, key];
     }
+    this.saveSetup();
+    cx.notify();
+  }
+
+  toggleAutoTrust(cx) {
+    this.autoTrustWorktrees = !this.autoTrustWorktrees;
     this.saveSetup();
     cx.notify();
   }
@@ -391,7 +621,13 @@ export default class StampedeMod extends View {
 
   pollActiveRun(cx) {
     const activeRun = shared(RUN_KEY);
-    if (!activeRun || this.dispatching) return;
+    if (!activeRun) return;
+    try {
+      this.watchBlockedWorkers(activeRun, cx);
+    } catch (e) {
+      warn("blocked-worker watch failed:", String(e));
+    }
+    if (this.dispatching) return;
 
     // Guard: never dispatch a new round while any worker from the current round is still actively working
     const hasRunningWorkers = (activeRun.tasks ?? []).some((task) => {
@@ -414,6 +650,7 @@ export default class StampedeMod extends View {
           if (!parsed || parsed.approvedByUser !== true || !Array.isArray(parsed.tasks) || parsed.tasks.length === 0) {
             return;
           }
+          if (isExamplePlan(parsed)) return;
           const planId = canonicalPlanId(parsed);
           const dispatchedIds = Array.isArray(activeRun.dispatchedPlanIds)
             ? activeRun.dispatchedPlanIds
@@ -438,6 +675,8 @@ export default class StampedeMod extends View {
   async dispatchWorkers(activeRun, plan, planId, cx) {
     const current = shared(RUN_KEY);
     if (!current || current.id !== activeRun.id || this.dispatching) return;
+    // Never dispatch the Leader prompt's format example.
+    if (isExamplePlan(plan) || String(planId).trim().toUpperCase() === EXAMPLE_PLAN_ID) return;
 
     const dispatchedIds = Array.isArray(current.dispatchedPlanIds)
       ? current.dispatchedPlanIds
@@ -540,7 +779,11 @@ export default class StampedeMod extends View {
           const addArgs = exists
             ? ["worktree", "add", wtPath, task.branch]
             : ["worktree", "add", "-b", task.branch, wtPath, baseBranch];
-          await gitExec(updated.repo, addArgs, updated.machine);
+          const added = await gitExec(updated.repo, addArgs, updated.machine);
+          task.worktree = wtPath;
+          if (added.ok) {
+            await this.linkNodeModules(updated.repo, wtPath, updated.machine);
+          }
 
           const res = run("space.new", {
             folder: wtPath,
@@ -606,6 +849,137 @@ export default class StampedeMod extends View {
       this.error = `Integration failed: ${String(e)}`;
     }
     this.busy = false;
+    cx.notify();
+  }
+
+  /** Symlink repo/node_modules into a fresh worktree and keep it out of git. Never throws. */
+  async linkNodeModules(repo, wtPath, on) {
+    try {
+      const src = `${repo}/node_modules`;
+      const dst = `${wtPath}/node_modules`;
+      const hasSrc = (await exec("test", ["-d", src], { cwd: repo, on })).code === 0;
+      if (!hasSrc) return;
+      // -e misses dangling symlinks, so also check -L.
+      const hasDst = (await exec("sh", ["-c", 'test -e "$1" || test -L "$1"', "sh", dst], { cwd: wtPath, on })).code === 0;
+      if (!hasDst) {
+        const ln = await exec("ln", ["-s", src, dst], { cwd: wtPath, on });
+        if (ln.code !== 0) {
+          warn(`could not link node_modules into ${wtPath}:`, (ln.stderr ?? ln.stdout ?? "").trim());
+          return;
+        }
+      }
+      const common = await gitExec(wtPath, ["rev-parse", "--path-format=absolute", "--git-common-dir"], on);
+      if (!common.ok || !common.out) {
+        warn(`could not find git common dir for ${wtPath}:`, common.err);
+        return;
+      }
+      const ex = await exec("sh", ["-c", ENSURE_EXCLUDE_SH, "sh", `${common.out}/info/exclude`], { cwd: wtPath, on });
+      if (ex.code !== 0) warn("could not update info/exclude:", (ex.stderr ?? ex.stdout ?? "").trim());
+    } catch (e) {
+      warn(`node_modules link failed for ${wtPath}:`, String(e));
+    }
+  }
+
+  /**
+   * Dashboard only: for each blocked worker, read its screen (throttled per task), cache any
+   * trust dialog for the card, notify once per blocked episode, and auto-trust when allowed.
+   */
+  watchBlockedWorkers(activeRun, cx) {
+    if (props()?.mode !== "dashboard") return;
+    const now = Date.now();
+    const seen = new Set();
+    for (const task of activeRun.tasks ?? []) {
+      const key = `${activeRun.id}:${task.id}`;
+      seen.add(key);
+      const live = this.findWorkerLiveStatus(activeRun, task);
+      if (live?.status !== "blocked") {
+        delete this.blockState[key];
+        delete this.trustCache[key];
+        continue;
+      }
+      let bs = this.blockState[key];
+      if (!bs) bs = this.blockState[key] = { notified: false };
+      if (!live.terminal) {
+        if (!bs.notified) {
+          bs.notified = true;
+          this.notifyBlocked(task, false);
+        }
+        continue;
+      }
+      const cache = this.trustCache[key];
+      if (cache && (cache.pending || now - cache.at < TRUST_READ_INTERVAL_MS)) continue;
+      this.trustCache[key] = { ...(cache ?? {}), pending: true, at: now };
+      const terminal = live.terminal;
+      cx.spawn(async (cx) => {
+        let dialog = null;
+        try {
+          const res = await hc(["read", "--lines", "40", terminal]);
+          if (res.code === 0) dialog = parseTrustDialog(res.stdout ?? "") ?? null;
+        } catch {}
+        // The task left the blocked state (or a new episode began) while we were reading.
+        if (this.blockState[key] !== bs) return;
+        this.trustCache[key] = {
+          at: Date.now(),
+          pending: false,
+          terminal,
+          dialog,
+          folder: trustDialogFolder(dialog),
+          excerpt: trustDialogExcerpt(dialog, 6),
+        };
+        const latest = shared(RUN_KEY);
+        const accepted = this.autoTrustCounts[key] ?? 0;
+        const auto = shouldAutoTrust({
+          enabled: (shared(SETUP_KEY) ?? {}).autoTrustWorktrees === true,
+          dialog,
+          task,
+          sameCheckout: Boolean(latest?.id === activeRun.id ? latest.sameCheckout : activeRun.sameCheckout),
+          userHome: home(),
+          repoName: activeRun.repoName,
+          acceptedCount: accepted,
+        });
+        if (auto) {
+          this.autoTrustCounts[key] = accepted + 1;
+          bs.notified = true; // the auto-trust notification replaces "needs you"
+          try {
+            await hc(["keys", terminal, ...dialog.acceptKeys]);
+          } catch (e) {
+            warn(`auto-trust keys failed for ${task.id}:`, String(e));
+          }
+          // Give the harness time to leave the dialog before reading again.
+          this.trustCache[key] = { at: Date.now() + TRUST_READ_INTERVAL_MS, pending: false, terminal, dialog: null };
+          notify({
+            title: "Stampede auto-trusted a worktree",
+            body: `Accepted folder trust for ${task.id} (${task.preferred_harness}) in ${task.worktree} (${accepted + 1}/${MAX_AUTO_TRUSTS_PER_TASK}).`,
+            level: "info",
+          });
+        } else if (!bs.notified) {
+          bs.notified = true;
+          this.notifyBlocked(task, Boolean(dialog));
+        }
+        cx.notify();
+      });
+    }
+    for (const k of Object.keys(this.trustCache)) if (!seen.has(k)) delete this.trustCache[k];
+    for (const k of Object.keys(this.blockState)) if (!seen.has(k)) delete this.blockState[k];
+  }
+
+  notifyBlocked(task, isTrust) {
+    notify({
+      title: "Stampede worker needs you",
+      body: isTrust
+        ? `Task ${task.id} (${task.preferred_harness}) is waiting for folder trust.`
+        : `Task ${task.id} (${task.preferred_harness}) is blocked.`,
+      level: "info",
+    });
+  }
+
+  sendTrustKeys(key, terminal, keys, cx) {
+    if (!terminal || !keys?.length) return;
+    Promise.resolve()
+      .then(() => hc(["keys", terminal, ...keys]))
+      .catch((e) => warn(`hc keys failed for ${terminal}:`, String(e)));
+    // Drop the cached dialog; the next poll re-reads the screen.
+    delete this.trustCache[key];
     cx.notify();
   }
 
@@ -877,6 +1251,15 @@ export default class StampedeMod extends View {
                             : st === "done"
                               ? t.done
                               : t.muted;
+                      const openTab = () => {
+                        if (live?.spaceId) run("space.select", { id: live.spaceId });
+                        if (live?.tabId) run("tab.select", { id: live.tabId });
+                      };
+                      const trustKey = `${activeRun.id}:${task.id}`;
+                      const trust = st === "blocked" ? this.trustCache?.[trustKey] : null;
+                      const dlg = trust?.dialog ?? null;
+                      // Expanded trust card: buttons handle clicks, so the card itself is not clickable.
+                      const expanded = Boolean(dlg);
                       return v_flex()
                         .id(`task-card-${task.id}`)
                         .p(10)
@@ -885,12 +1268,12 @@ export default class StampedeMod extends View {
                         .bg(t.background)
                         .border(1)
                         .border_color(st === "blocked" ? t.blocked : t.border)
-                        .cursor_pointer()
-                        .hover((s) => s.bg(t.hover))
-                        .on_click(() => {
-                          if (live?.spaceId) run("space.select", { id: live.spaceId });
-                          if (live?.tabId) run("tab.select", { id: live.tabId });
-                        })
+                        .when(!expanded, (el) =>
+                          el
+                            .cursor_pointer()
+                            .hover((s) => s.bg(t.hover))
+                            .on_click(() => openTab()),
+                        )
                         .child(
                           h_flex()
                             .justify_between()
@@ -923,7 +1306,8 @@ export default class StampedeMod extends View {
                             ),
                         )
                         .child(div().text_size(12).text_color(t.foreground).truncate().child(task.title))
-                        .child(div().text_size(10.5).text_color(t.dim).truncate().child(`scope: ${(task.write_scope ?? []).join(", ")}`));
+                        .child(div().text_size(10.5).text_color(t.dim).truncate().child(`scope: ${(task.write_scope ?? []).join(", ")}`))
+                        .when(expanded, (el) => el.child(this.renderTrustPanel(t, task, trustKey, trust, openTab)));
                     }),
                   ),
               )
@@ -948,6 +1332,44 @@ export default class StampedeMod extends View {
       )
       .when(Boolean(this.statusMsg), (el) => el.child(div().text_size(11.5).text_color(t.done).child(this.statusMsg)))
       .when(Boolean(this.error), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(this.error)));
+  }
+
+  renderTrustPanel(t, task, trustKey, trust, openTab) {
+    const dlg = trust.dialog;
+    const canAccept = Array.isArray(dlg.acceptKeys) && dlg.acceptKeys.length > 0;
+    const button = (id, label, primary, onClick) =>
+      div()
+        .id(`${id}-${task.id}`)
+        .px(9)
+        .py(4)
+        .rounded(5)
+        .bg(primary ? t.accent : t.raised)
+        .text_size(11)
+        .font_semibold()
+        .text_color(primary ? t.accent_foreground : t.muted)
+        .cursor_pointer()
+        .hover((s) => (primary ? s.bg(t.solid).text_color(t.solid_foreground) : s.bg(t.hover).text_color(t.foreground)))
+        .on_click(onClick)
+        .child(label);
+    return v_flex()
+      .p(8)
+      .gap(4)
+      .rounded(6)
+      .bg(t.raised)
+      .child(div().text_size(11).font_semibold().text_color(t.blocked).child("Waiting for folder trust"))
+      .when(Boolean(trust.folder), (el) => el.child(div().text_size(11).text_color(t.foreground).truncate().child(trust.folder)))
+      .children((trust.excerpt ?? []).map((line) => div().text_size(10.5).text_color(t.muted).truncate().child(line)))
+      .when(!canAccept, (el) => el.child(div().text_size(11).text_color(t.foreground).child("Needs your choice in the tab")))
+      .child(
+        h_flex()
+          .gap(6)
+          .when(canAccept, (el) =>
+            el
+              .child(button("trust-accept", "Trust and continue", true, (_e, cx) => this.sendTrustKeys(trustKey, trust.terminal, dlg.acceptKeys, cx)))
+              .child(button("trust-quit", "Quit", false, (_e, cx) => this.sendTrustKeys(trustKey, trust.terminal, ["esc"], cx))),
+          )
+          .child(button("trust-open", "Open tab", false, () => openTab())),
+      );
   }
 
   renderAgentRow(t, a) {
@@ -1127,6 +1549,32 @@ export default class StampedeMod extends View {
                   .child("Same-Checkout Tabs"),
               ),
           ),
+      )
+      .child(
+        h_flex()
+          .id("auto-trust-toggle")
+          .px(10)
+          .py(6)
+          .gap(8)
+          .rounded(7)
+          .bg(t.raised)
+          .items_center()
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.toggleAutoTrust(cx))
+          .child(
+            div()
+              .px(6)
+              .py(1)
+              .rounded(4)
+              .text_size(10.5)
+              .font_semibold()
+              .bg(this.autoTrustWorktrees ? t.accent : t.surface)
+              .text_color(this.autoTrustWorktrees ? t.accent_foreground : t.muted)
+              .child(this.autoTrustWorktrees ? "On" : "Off"),
+          )
+          .child(div().text_size(12).text_color(t.foreground).child("Auto-trust Stampede worktrees"))
+          .child(div().text_size(10.5).text_color(t.dim).truncate().child("accepts folder trust only under ~/.herdr/worktrees/<repo>/, max 2 per task")),
       )
       .child(
         div()
