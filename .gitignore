@@ -10,3 +10,5 @@ state/
 *.db-wal
 *.db-shm
 .env
+.gnosis/
+.tickets/

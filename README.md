@@ -13,7 +13,7 @@ It includes both:
 ### 1. Install the Stampede Mod
 
 ```sh
-git clone https://github.com/ogro/stampede.git
+git clone https://github.com/dsmailes/stampede.git
 cd stampede
 npm ci
 npm run install:herdr
@@ -77,3 +77,9 @@ Click **Start Coordinated Stampede →** (optionally typing your goal first):
 - [`docs/provider-compatibility.md`](docs/provider-compatibility.md) — Herdr harness compatibility matrix, rate-limit handling, and folder-trust behavior.
 - [`skills/swarm-leader/SKILL.md`](skills/swarm-leader/SKILL.md) — Leader harness skill for conversational planning and orchestration.
 - [`templates/AGENTS.swarm.md`](templates/AGENTS.swarm.md) — Delimited project policy template for `AGENTS.md`.
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
