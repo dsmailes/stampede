@@ -1,5 +1,8 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { fileURLToPath } from "node:url";
+import path from "node:path";
 
 import {
   RUNS_KEY,
@@ -478,6 +481,29 @@ describe("lib/runs.js", () => {
       assert.equal(adopted.spaceId, null);
       assert.deepEqual(adopted.workers, []);
       assert.equal(adopted.phase, "planning");
+    });
+  });
+
+  describe("runtime environment purity", () => {
+    test("runs.js has no node built-in or external module imports", () => {
+      const currentDir = path.dirname(fileURLToPath(import.meta.url));
+      const runsSource = fs.readFileSync(path.join(currentDir, "runs.js"), "utf8");
+
+      // Verify no import statements exist in runs.js
+      const importMatches = runsSource.match(/^\s*import\s+.*/gm) || [];
+      assert.deepEqual(
+        importMatches,
+        [],
+        "lib/runs.js must not contain any import statements (runtime cannot resolve node:* or packages)"
+      );
+
+      // Verify no require() calls exist
+      const requireMatches = runsSource.match(/\brequire\s*\(/g) || [];
+      assert.deepEqual(
+        requireMatches,
+        [],
+        "lib/runs.js must not contain require() calls"
+      );
     });
   });
 });
