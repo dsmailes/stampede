@@ -12,9 +12,9 @@ Stampede is **harness-agnostic**: `TaskContract.preferred_harness`, the schedule
 
 | Harness | Kind ID | Role Support | Subscription Auth | Startup Trust Dialog | Live Validation Status | Notes |
 |---|---|---|---|---|---|---|
-| **Claude Code** | `claude` | Leader / Worker | Existing CLI login (`claude`) | Numbered or unnumbered (`❯ No, exit` / `Yes, I trust this folder`) | Live-verified (Phase 0/1) | High unattended stability; recommended default when installed. |
-| **Codex CLI** | `codex` | Leader / Worker | Existing CLI login (`codex`) | Numbered menu (`1. Yes, proceed`) | Live-verified (Phase 0) | Can self-update on launch (`Please restart`) or show an update dialog; `HerdrAdapter.startAgent` handles fresh-name relaunch on restart prompts and fails safe (`not_ready`) on unparsed dialogs. |
-| **Antigravity CLI** | `agy` | Leader / Worker | Existing CLI login (`agy`) | Numbered menu | Live-verified (Phase 0) | Tested concurrently alongside `claude` in isolated worktrees. `antigravity` is accepted as an alias for `agy`. |
+| **Claude Code** | `claude` | Leader / Worker | Existing CLI login (`claude`) | Numbered menu with a `❯` cursor | Live-verified (Phase 0/1) | High unattended stability; recommended default when installed. |
+| **Codex CLI** | `codex` | Leader / Worker | Existing CLI login (`codex`) | Numbered menu with a `›` cursor (`1. Trust and continue` / `2. Quit`), trust applied at the repo root | Live-verified (Phase 0) | Can self-update on launch (`Please restart`) or show an update dialog; `HerdrAdapter.startAgent` handles fresh-name relaunch on restart prompts and fails safe (`not_ready`) on unparsed dialogs. |
+| **Antigravity CLI** | `agy` | Leader / Worker | Existing CLI login (`agy`) | Unnumbered menu with a plain `>` cursor (`Yes, I trust this folder` / `No, exit`) | Live-verified (Phase 0) | Tested concurrently alongside `claude` in isolated worktrees. `antigravity` is accepted as an alias for `agy`. |
 | **Other Herdr Harnesses** | `gemini`, `cursor`, `opencode`, `copilot`, `cline`, `amp`, `droid`, `kiro`, `devin`, etc. | Leader / Worker | Existing CLI login per harness | Parsed via `parseTrustDialog` (deny by default) | Supported via generic adapter | Probed automatically by `init` and `detectHarness()` when installed on `PATH` and wired via `herdr integration install <kind>`. |
 
 ## Authentication & Subscription Policy
@@ -29,6 +29,10 @@ Stampede is **harness-agnostic**: `TaskContract.preferred_harness`, the schedule
 
 - **Default policy (`requireApprovalPolicy`):** Denies automatic keypresses into folder-trust dialogs and marks the task `needs_human` so a human can inspect and approve the worktree.
 - **Opt-in (`--auto-approve-trust` / `STAMPEDE_AUTO_APPROVE_TRUST=1`):** Intended **only** for controlled fixture validation. Note that accepting a folder-trust dialog causes the underlying harness CLI to record the worktree path in its own user config (e.g., `~/.claude.json` or `~/.codex/config.toml`).
+- **Trust-prompt notes:**
+  - **Codex:** Numbered menu with a `›` cursor (`1. Trust and continue` / `2. Quit`), trust applied at the repo root.
+  - **Antigravity:** Unnumbered menu with a plain `>` cursor (`Yes, I trust this folder` / `No, exit`).
+  - **Claude Code:** Numbered menu with a `❯` cursor.
 
 ## Herdr Integration Hooks
 

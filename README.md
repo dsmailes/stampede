@@ -46,11 +46,19 @@ Inside Herdr.app, press **`Cmd+Shift+S`** (or open the command palette with **`C
 
 Click **Start Coordinated Stampede →** (optionally typing your goal first):
 - Stampede opens a focused **`Leader (<harness>)`** tab in your space.
-- Discuss what you want to build or fix with the Leader. The Leader inspects the repository in read-only mode and proposes a parallel task breakdown with disjoint `write_scope` globs across your Worker harnesses.
+- Discuss what you want to build or fix with the Leader. The Leader inspects the repository in read-only mode and proposes a parallel task breakdown with disjoint `write_scope` globs across your Worker harnesses. The Leader prompt's example marker uses the reserved planId `EXAMPLE`, which Stampede never dispatches, so real plans use ids like `round-1` or `round-2`.
 - Reply to approve the plan. As soon as you approve, Stampede automatically:
   1. Creates an isolated Git worktree (`~/.herdr/worktrees/<repo>/stampede-<task-id>`) on branch `stampede/<task-id>` for each task.
   2. Launches each assigned Worker harness concurrently in its own worktree space (nested under your repository in the Herdr Spaces sidebar).
   3. Lets you merge all verified worker branches onto `stampede/integration` in one click (**Integrate onto `stampede/integration`**).
+
+---
+
+## Worker Folder Trust
+
+Codex, Antigravity and Claude Code ask for folder trust the first time they open a new worktree. The live coordinator panel shows a blocked worker's trust prompt inline with **Trust and continue** / **Quit** / **Open tab** buttons, and ambiguous prompts offer only **Open tab**. A desktop notification fires when a worker becomes blocked.
+
+There is an opt-in **Auto-trust Stampede worktrees** toggle in the setup dialog, off by default; it only accepts unambiguous prompts, only for worktrees under `~/.herdr/worktrees/<repo>/`, at most twice per task, and always notifies. Codex warns that trust applies to the whole repository root and is saved, so it usually prompts once per repo. Stampede symlinks the repo's `node_modules` into new worktrees (excluded via `.git/info/exclude`) so workers can run tests.
 
 ---
 

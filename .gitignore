@@ -1,4 +1,4 @@
-node_modules/
+node_modules
 dist/
 # plugin runtime state (normally lives in HERDR_PLUGIN_STATE_DIR)
 state/
