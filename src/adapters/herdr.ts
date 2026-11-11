@@ -186,7 +186,7 @@ export function detectRestartNeeded(text: string): boolean {
 const NEGATIVE = /\b(no|exit|quit|cancel|don'?t|do not|deny|reject)\b/i;
 const POSITIVE = /\b(trust|proceed|continue)\b/i;
 
-const NUMBERED = /^\s*(?:([❯›▶→])\s+)?(\d+)[.)]\s+(.+?)\s*$/;
+const NUMBERED = /^\s*(?:([❯›▶→>])\s+)?(\d+)[.)]\s+(.+?)\s*$/;
 
 /**
  * Unnumbered menus (e.g. Claude Code: `❯ No, exit` / `  Yes, I trust this folder`).
@@ -194,23 +194,28 @@ const NUMBERED = /^\s*(?:([❯›▶→])\s+)?(\d+)[.)]\s+(.+?)\s*$/;
  */
 function parseUnnumberedOptions(text: string): { num: number; label: string; marked: boolean }[] | undefined {
   const lines = text.split(/\r?\n/);
-  const markedIdx = lines.flatMap((l, i) => (/^\s*[❯›▶→]\s+\S/.test(l) ? [i] : []));
+  const markedIdx = lines.flatMap((l, i) => (/^\s*[❯›▶→>]\s+\S/.test(l) ? [i] : []));
   if (markedIdx.length !== 1) return undefined;
   let a = markedIdx[0]!;
   let b = a;
   while (a > 0 && lines[a - 1]!.trim() !== "") a--;
   while (b < lines.length - 1 && lines[b + 1]!.trim() !== "") b++;
-  return lines.slice(a, b + 1).map((l, i) => ({
+  const options = lines.slice(a, b + 1).map((l, i) => ({
     num: i + 1,
-    label: l.replace(/^\s*[❯›▶→]?\s*/, "").trim(),
-    marked: /^\s*[❯›▶→]\s/.test(l),
+    label: l.replace(/^\s*[❯›▶→>]?\s*/, "").trim(),
+    marked: /^\s*[❯›▶→>]\s/.test(l),
   }));
+  // A plain `>` also appears in quoted terminal output. Treat it as a cursor
+  // only when the surrounding lines form an unmistakable trust choice.
+  if (lines[markedIdx[0]!]!.trimStart().startsWith(">") &&
+      (!options.some((o) => POSITIVE.test(o.label)) || !options.some((o) => NEGATIVE.test(o.label)))) return undefined;
+  return options;
 }
 
 /**
  * Parse a folder-trust dialog from visible pane text. Returns undefined if none is present.
  * Only the LAST block of consecutive numbered lines (numbered exactly 1..n) is considered.
- * The highlight is a space-separated cursor marker (❯ › ▶ →); exactly one is required,
+ * The highlight is a space-separated cursor marker (❯ › ▶ → >); exactly one is required,
  * otherwise `selected`/`acceptKeys` are undefined (never guessed).
  */
 export function parseTrustDialog(text: string): TrustDialog | undefined {
