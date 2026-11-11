@@ -10,6 +10,7 @@ import {
   spaces,
   panes,
   agents,
+  terminals,
   run,
   exec,
   hc,
@@ -522,13 +523,16 @@ export default class StampedeMod extends View {
         const workerPrompt = buildWorkerPrompt(task, baseBranch, wantsSameCheckout);
 
         if (wantsSameCheckout) {
-          run("tab.new", {
+          const res = run("tab.new", {
             name: task.tabName,
             space: updated.spaceId,
             folder: updated.repo,
             argv: argvForTask(agentObj),
             task: workerPrompt,
           });
+          task.tabId = res?.tab ?? null;
+          task.terminal = res?.terminal ?? null;
+          task.spaceId = res?.space ?? updated.spaceId ?? null;
         } else {
           const slug = task.branch.replace(/[^A-Za-z0-9._-]+/g, "-");
           const wtPath = `${userHome}/.herdr/worktrees/${updated.repoName}/${slug}`;
@@ -538,15 +542,19 @@ export default class StampedeMod extends View {
             : ["worktree", "add", "-b", task.branch, wtPath, baseBranch];
           await gitExec(updated.repo, addArgs, updated.machine);
 
-          run("space.new", {
+          const res = run("space.new", {
             folder: wtPath,
             machine: updated.machine,
             tab: task.tabName,
             argv: argvForTask(agentObj),
             task: workerPrompt,
           });
+          task.tabId = res?.tab ?? null;
+          task.terminal = res?.terminal ?? null;
+          task.spaceId = res?.space ?? null;
         }
       }
+      setShared(RUN_KEY, updated);
 
       notify({
         title: round > 1 ? `Stampede Dispatched (Round ${round}: ${updated.tasks.length} workers)` : `Stampede Dispatched (${updated.tasks.length} workers)`,
@@ -602,22 +610,170 @@ export default class StampedeMod extends View {
   }
 
   findWorkerLiveStatus(activeRun, task) {
+    if (!task) return { spaceId: null, tabId: null, terminal: null, status: "unknown" };
+
     const allSpaces = spaces();
     const allPanes = panes();
+    const allTerms = typeof terminals === "function" ? terminals() : [];
+    const allAgents = typeof agents === "function" ? agents() : [];
+
+    function inspectTerminal(termAddr) {
+      if (!termAddr) return { live: false, status: "gone" };
+      const ct = allTerms.find((x) => x.address === termAddr || x.id === termAddr);
+      if (ct) {
+        if (ct.state === "finished" || ct.state === "dead" || ct.state === "killed") {
+          return { live: false, status: "gone" };
+        }
+        const s = ct.status;
+        if (s === "working" || s === "blocked" || s === "done" || s === "idle") {
+          return { live: true, status: s };
+        }
+        return { live: true, status: "idle" };
+      }
+      if (allTerms.length > 0) {
+        return { live: false, status: "gone" };
+      }
+      const p = allPanes.find((x) => x.terminal === termAddr);
+      if (p) {
+        const s = p.status;
+        if (s === "working" || s === "blocked" || s === "done" || s === "idle") {
+          return { live: true, status: s };
+        }
+        return { live: true, status: "idle" };
+      }
+      return { live: false, status: "gone" };
+    }
+
+    function resolveLiveStatus(termStatus, paneStatus, tabStatus, agentStatus) {
+      if (termStatus === "blocked" || paneStatus === "blocked" || tabStatus === "blocked" || agentStatus === "blocked") {
+        return "blocked";
+      }
+      if (termStatus === "working" || paneStatus === "working" || tabStatus === "working" || agentStatus === "working") {
+        return "working";
+      }
+      if (termStatus === "done" || paneStatus === "done" || tabStatus === "done" || agentStatus === "done") {
+        return "done";
+      }
+      if (termStatus === "idle" || paneStatus === "idle" || tabStatus === "idle" || agentStatus === "idle") {
+        return "idle";
+      }
+      return "idle";
+    }
+
+    function locate(tabId, termAddr) {
+      let spaceId = null;
+      let matchedTabId = tabId || null;
+      let matchedTerm = termAddr || null;
+      let tabStatus = null;
+      let paneStatus = null;
+
+      if (tabId) {
+        for (const s of allSpaces) {
+          const tb = (s.tabs ?? []).find((t) => t.id === tabId);
+          if (tb) {
+            spaceId = s.id;
+            matchedTabId = tb.id;
+            tabStatus = tb.status;
+            const p = allPanes.find((x) => x.tab === tb.id && x.terminal);
+            if (p) {
+              if (!matchedTerm) matchedTerm = p.terminal;
+              paneStatus = p.status;
+            }
+            break;
+          }
+        }
+      }
+
+      if (!spaceId && termAddr) {
+        const p = allPanes.find((x) => x.terminal === termAddr);
+        if (p) {
+          paneStatus = p.status;
+          matchedTabId = p.tab;
+          for (const s of allSpaces) {
+            const tb = (s.tabs ?? []).find((t) => t.id === p.tab);
+            if (tb) {
+              spaceId = s.id;
+              tabStatus = tb.status;
+              break;
+            }
+          }
+        }
+      }
+
+      const ag = matchedTerm ? allAgents.find((a) => a.address === matchedTerm) : null;
+      return { spaceId, tabId: matchedTabId, terminal: matchedTerm, tabStatus, paneStatus, agentStatus: ag?.status ?? null };
+    }
+
+    // 1. Look up by task.terminal first
+    if (typeof task.terminal === "string" && task.terminal.trim()) {
+      const termAddr = task.terminal.trim();
+      const termState = inspectTerminal(termAddr);
+      const loc = locate(task.tabId, termAddr);
+      if (!termState.live) {
+        return { spaceId: loc.spaceId, tabId: loc.tabId, terminal: termAddr, status: "gone" };
+      }
+      const status = resolveLiveStatus(termState.status, loc.paneStatus, loc.tabStatus, loc.agentStatus);
+      return { spaceId: loc.spaceId, tabId: loc.tabId, terminal: termAddr, status };
+    }
+
+    // 2. Look up by task.tabId
+    if (typeof task.tabId === "string" && task.tabId.trim()) {
+      const loc = locate(task.tabId.trim(), null);
+      if (!loc.spaceId) {
+        return { spaceId: null, tabId: task.tabId, terminal: null, status: "gone" };
+      }
+      if (loc.terminal) {
+        const termState = inspectTerminal(loc.terminal);
+        if (!termState.live) {
+          return { spaceId: loc.spaceId, tabId: loc.tabId, terminal: loc.terminal, status: "gone" };
+        }
+        const status = resolveLiveStatus(termState.status, loc.paneStatus, loc.tabStatus, loc.agentStatus);
+        return { spaceId: loc.spaceId, tabId: loc.tabId, terminal: loc.terminal, status };
+      }
+      return { spaceId: loc.spaceId, tabId: loc.tabId, terminal: null, status: "gone" };
+    }
+
+    // 3. Fallback: Name matching for runs saved before this change
+    // Prefer a live terminal over an ended one
+    const candidates = [];
+    const baseId = (task.id || "").replace(/-r\d+$/, "");
+
     for (const s of allSpaces) {
       for (const tb of s.tabs ?? []) {
-        if (tb.name === task.tabName || tb.name.startsWith(`${task.id} (`)) {
+        const nameMatches =
+          tb.name === task.tabName ||
+          tb.name.startsWith(`${task.id} (`) ||
+          (baseId && (tb.name === `${baseId} (${task.preferred_harness})` || tb.name.startsWith(`${baseId} (`)));
+
+        if (nameMatches) {
           const p = allPanes.find((x) => x.tab === tb.id && x.terminal);
-          return {
+          const termAddr = p?.terminal ?? null;
+          const termState = inspectTerminal(termAddr);
+          const ag = termAddr ? allAgents.find((a) => a.address === termAddr) : null;
+          const status = termState.live
+            ? resolveLiveStatus(termState.status, p?.status, tb.status, ag?.status)
+            : "gone";
+          candidates.push({
             spaceId: s.id,
             tabId: tb.id,
-            terminal: p?.terminal ?? null,
-            status: tb.status || p?.status || "idle",
-          };
+            terminal: termAddr,
+            live: termState.live,
+            status,
+          });
         }
       }
     }
-    return null;
+
+    if (candidates.length > 0) {
+      const liveCand = candidates.find((c) => c.live);
+      if (liveCand) {
+        return { spaceId: liveCand.spaceId, tabId: liveCand.tabId, terminal: liveCand.terminal, status: liveCand.status };
+      }
+      const lastCand = candidates[candidates.length - 1];
+      return { spaceId: lastCand.spaceId, tabId: lastCand.tabId, terminal: lastCand.terminal, status: "gone" };
+    }
+
+    return { spaceId: null, tabId: null, terminal: null, status: "gone" };
   }
 
   renderDashboard(t, activeRun) {
@@ -712,8 +868,15 @@ export default class StampedeMod extends View {
                   .children(
                     (activeRun.tasks ?? []).map((task) => {
                       const live = this.findWorkerLiveStatus(activeRun, task);
-                      const st = live?.status ?? "working";
-                      const badgeColor = st === "working" ? t.working : st === "blocked" ? t.blocked : st === "done" ? t.done : t.muted;
+                      const st = live?.status ?? "unknown";
+                      const badgeColor =
+                        st === "working"
+                          ? t.working
+                          : st === "blocked"
+                            ? t.blocked
+                            : st === "done"
+                              ? t.done
+                              : t.muted;
                       return v_flex()
                         .id(`task-card-${task.id}`)
                         .p(10)
@@ -740,7 +903,24 @@ export default class StampedeMod extends View {
                                 .when(st !== "working", (d) => d.child(div().size(8).rounded(4).bg(badgeColor)))
                                 .child(div().font_semibold().text_color(t.foreground).child(`${task.id} · ${task.preferred_harness}`)),
                             )
-                            .child(div().text_size(11).text_color(badgeColor).child(st)),
+                            .child(
+                              h_flex()
+                                .gap(6)
+                                .items_center()
+                                .when(Boolean(live?.terminal), (d) =>
+                                  d.child(
+                                    div()
+                                      .text_size(10.5)
+                                      .text_color(t.muted)
+                                      .bg(t.raised)
+                                      .px(5)
+                                      .py(1)
+                                      .rounded(4)
+                                      .child(live.terminal),
+                                  ),
+                                )
+                                .child(div().text_size(11).text_color(badgeColor).child(st)),
+                            ),
                         )
                         .child(div().text_size(12).text_color(t.foreground).truncate().child(task.title))
                         .child(div().text_size(10.5).text_color(t.dim).truncate().child(`scope: ${(task.write_scope ?? []).join(", ")}`));
