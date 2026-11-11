@@ -14,7 +14,7 @@ const SHA_1 = "1".repeat(40);
 const SHA_2 = "2".repeat(40);
 const SHA_3 = "3".repeat(40);
 
-test("P2 planTasks (sta-vcd8): persists multi-task DAG in topological order, supports dry-run, rejects invalid graphs", () => {
+test("planTasks: persists multi-task DAG in topological order, supports dry-run, rejects invalid graphs", () => {
   const store = new Store(":memory:");
   const spec = [
     // Deliberately provide dependent task t3 before its dependencies t1, t2
@@ -61,7 +61,7 @@ test("P2 planTasks (sta-vcd8): persists multi-task DAG in topological order, sup
   store.close();
 });
 
-test("P2 runTasks (sta-kp72): runs 2 ready tasks concurrently in separate worktrees, leases each once, then runs dependent task", async () => {
+test("runTasks: runs 2 ready tasks concurrently in separate worktrees, leases each once, then runs dependent task", async () => {
   const store = new Store(":memory:");
   planTasks(
     store,
@@ -165,7 +165,7 @@ test("P2 runTasks (sta-kp72): runs 2 ready tasks concurrently in separate worktr
   store.close();
 });
 
-test("P2 runTasks (sta-kp72): stopOnFirstFailure stops scheduling further tasks and leaves dependents blocked", async () => {
+test("runTasks: stopOnFirstFailure stops scheduling further tasks and leaves dependents blocked", async () => {
   const store = new Store(":memory:");
   planTasks(
     store,
@@ -210,7 +210,7 @@ test("P2 runTasks (sta-kp72): stopOnFirstFailure stops scheduling further tasks 
   store.close();
 });
 
-test("P2 statusView & formatStatus (sta-4a10): reports per-task state, harness, branch, and DAG blockers", () => {
+test("statusView & formatStatus: reports per-task state, harness, branch, and DAG blockers", () => {
   const store = new Store(":memory:");
   planTasks(
     store,
@@ -268,7 +268,7 @@ test("P2 statusView & formatStatus (sta-4a10): reports per-task state, harness, 
   store.close();
 });
 
-test("P2 exit-gate validation (sta-le3s): two concurrent workers in real isolated git worktrees with restart persistence", async () => {
+test("exit-gate validation: two concurrent workers in real isolated git worktrees with restart persistence", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "stampede-p2-gate-"));
   try {
     const repoDir = join(tmp, "repo");

@@ -19,7 +19,7 @@ import type { HerdrAdapter } from "./adapters/herdr.js";
 const SHA_BASE = "0".repeat(40);
 const SHA_OK = "a".repeat(40);
 
-test("P5 skill discovery & capability adapters: only directories with SKILL.md count as installed", async () => {
+test("skill discovery & capability adapters: only directories with SKILL.md count as installed", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "stampede-skills-"));
   try {
     mkdirSync(join(tmp, "valid-skill"), { recursive: true });
@@ -52,7 +52,7 @@ test("P5 skill discovery & capability adapters: only directories with SKILL.md c
   }
 });
 
-test("P5 rate-limit detection and exponential backoff calculation", () => {
+test("rate-limit detection and exponential backoff calculation", () => {
   assert.equal(detectRateLimitSignal("all good, tests passed"), undefined);
 
   const s1 = detectRateLimitSignal("Error 429: Rate limit reached. Retry after 45 seconds.");
@@ -70,7 +70,7 @@ test("P5 rate-limit detection and exponential backoff calculation", () => {
   assert.equal(computeBackoffCooldownMs(60_000, 2), 240_000);
 });
 
-test("P5 capability-first scheduling: never assigns a task to a harness lacking required_skills just to consume quota", () => {
+test("capability-first scheduling: never assigns a task to a harness lacking required_skills just to consume quota", () => {
   const store = new Store(":memory:");
   planTasks(
     store,
@@ -119,7 +119,7 @@ test("P5 capability-first scheduling: never assigns a task to a harness lacking 
   store.close();
 });
 
-test("P5 exit-gate 1 (automatic failover on rate-limit): task moves from rate-limited claude to permitted codex without losing state", async () => {
+test("exit-gate 1 (automatic failover on rate-limit): task moves from rate-limited claude to permitted codex without losing state", async () => {
   const store = new Store(":memory:");
   planTasks(
     store,
@@ -190,7 +190,7 @@ test("P5 exit-gate 1 (automatic failover on rate-limit): task moves from rate-li
   store.close();
 });
 
-test("P5 exit-gate 2 (wait on cooldown + performance & reservedCapacity ranking): waits when all harnesses are cooling down, then resumes", async () => {
+test("exit-gate 2 (wait on cooldown + performance & reservedCapacity ranking): waits when all harnesses are cooling down, then resumes", async () => {
   const store = new Store(":memory:");
   planTasks(
     store,
