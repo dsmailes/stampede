@@ -102,6 +102,7 @@ export interface StartAgentOptions {
   name: string;
   kind: string;
   paneId: string;
+  agentArgs?: string[];
   timeoutMs?: number;
   trustPolicy?: TrustPolicy;
   /** Max relaunches (with fresh names) after exit/"please restart". Default 1. */
@@ -414,6 +415,7 @@ export class HerdrAdapter {
       attempts.push(name);
       const argv = ["agent", "start", name, "--kind", o.kind, "--pane", o.paneId];
       if (o.timeoutMs) argv.push("--timeout", String(o.timeoutMs));
+      if (o.agentArgs?.length) argv.push("--", ...o.agentArgs);
       let startErr: HerdrError | undefined;
       let raw: unknown;
       try {

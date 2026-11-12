@@ -13,6 +13,9 @@ export interface TaskContract {
   preferred_harness: string;
   required_skills: string[];
   risk: Risk;
+  model?: string;
+  effort?: "low" | "medium" | "high";
+  fallback_harnesses?: string[];
 }
 
 const STRING_FIELDS = ["id", "title", "objective", "preferred_harness"] as const;
@@ -69,6 +72,9 @@ export function validate(input: unknown): string[] {
       seen.add(c.id);
     }
     if (!RISKS.includes(c.risk as Risk)) err(`unknown risk '${String(c.risk)}'`);
+    if (c.model !== undefined && (typeof c.model !== "string" || (c.model.trim() !== "" && !/^[A-Za-z0-9._:\/-]{1,80}$/.test(c.model.trim())))) err("field 'model' must be a valid model name");
+    if (c.effort !== undefined && !["low", "medium", "high"].includes(String(c.effort))) err("field 'effort' must be low, medium, or high");
+    if (c.fallback_harnesses !== undefined && (!Array.isArray(c.fallback_harnesses) || c.fallback_harnesses.some((h) => typeof h !== "string" || !h.trim()))) err("field 'fallback_harnesses' must be an array of harness names");
     if (Array.isArray(c.write_scope)) {
       if (c.write_scope.length === 0) err("write_scope must not be empty");
       for (const g of c.write_scope) {
