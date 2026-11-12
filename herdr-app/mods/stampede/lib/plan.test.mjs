@@ -3,7 +3,22 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import { mkdtemp, mkdir, writeFile, realpath } from "node:fs/promises";
-import { extractPlanMarker, resolvePlanFile, resolveIsolation, findScopeOverlaps, buildLeaderPrompt, markerKey } from "./plan.js";
+import {
+  extractPlanMarker,
+  resolvePlanFile,
+  resolveIsolation,
+  findScopeOverlaps,
+  buildLeaderPrompt,
+  markerKey,
+  canonicalPlanId,
+  argvForTask,
+  isValidModelName,
+  modelArgsFor,
+  normalizeHarnessKind,
+  validatePlan,
+  validateLeaderPlan,
+  normalizeTask,
+} from "./plan.js";
 
 const marker = "STAMPEDE_PLAN_x:";
 const plan = { planId: "p1", tasks: [{ id: "a" }] };
@@ -64,6 +79,244 @@ test("leader prompt describes file handoff and marker keys are stable", () => {
   assert.match(prompt, /backslashes/);
   assert.match(prompt, /EXAMPLE/);
   assert.match(prompt, /isolation/);
+  assert.match(prompt, /model/);
+  assert.match(prompt, /fallback/);
+  assert.match(prompt, /gemini gemini-2.5-pro/);
+  // Ensure the EXAMPLE marker line remains valid JSON on a single line
+  const exampleLine = prompt.split("\n").find((l) => l.startsWith(marker));
+  assert.ok(exampleLine);
+  assert.doesNotThrow(() => JSON.parse(exampleLine.slice(marker.length).trim()));
   assert.equal(markerKey("x"), markerKey("x"));
   assert.notEqual(markerKey("x"), markerKey("y"));
+});
+
+test("isValidModelName validates model name constraints", () => {
+  // Valid names
+  assert.equal(isValidModelName("sonnet"), true);
+  assert.equal(isValidModelName("claude-3-7-sonnet-20250219"), true);
+  assert.equal(isValidModelName("gpt-5-codex"), true);
+  assert.equal(isValidModelName("gemini-2.5-pro"), true);
+  assert.equal(isValidModelName("us.anthropic.claude-3-5-haiku-20241022-v1:0"), true);
+  assert.equal(isValidModelName("meta-llama/Llama-3-70b-chat"), true);
+  assert.equal(isValidModelName("a".repeat(80)), true);
+
+  // Invalid names
+  assert.equal(isValidModelName(""), false);
+  assert.equal(isValidModelName("   "), false);
+  assert.equal(isValidModelName("claude sonnet"), false);
+  assert.equal(isValidModelName("model;rm -rf"), false);
+  assert.equal(isValidModelName("model$name"), false);
+  assert.equal(isValidModelName("model&name"), false);
+  assert.equal(isValidModelName("model|name"), false);
+  assert.equal(isValidModelName("model>name"), false);
+  assert.equal(isValidModelName("model<name"), false);
+  assert.equal(isValidModelName("model`name`"), false);
+  assert.equal(isValidModelName("a".repeat(81)), false);
+  assert.equal(isValidModelName(null), false);
+  assert.equal(isValidModelName(undefined), false);
+  assert.equal(isValidModelName(123), false);
+  assert.equal(isValidModelName({}), false);
+});
+
+test("modelArgsFor produces correct flags and warnings across harnesses", () => {
+  // claude
+  assert.deepEqual(modelArgsFor("claude", "sonnet"), { args: ["--model", "sonnet"] });
+  assert.deepEqual(modelArgsFor(" Claude ", "claude-3-7-sonnet-20250219"), { args: ["--model", "claude-3-7-sonnet-20250219"] });
+  // codex without effort
+  assert.deepEqual(modelArgsFor("codex", "gpt-5-codex"), { args: ["-m", "gpt-5-codex"] });
+  // codex with effort (low, medium, high)
+  assert.deepEqual(modelArgsFor("codex", "gpt-5-codex", "low"), { args: ["-m", "gpt-5-codex", "-c", "model_reasoning_effort=low"] });
+  assert.deepEqual(modelArgsFor("codex", "gpt-5-codex", "medium"), { args: ["-m", "gpt-5-codex", "-c", "model_reasoning_effort=medium"] });
+  assert.deepEqual(modelArgsFor("codex", "gpt-5-codex", "high"), { args: ["-m", "gpt-5-codex", "-c", "model_reasoning_effort=high"] });
+  assert.deepEqual(modelArgsFor("codex", "gpt-5-codex", "HIGH"), { args: ["-m", "gpt-5-codex", "-c", "model_reasoning_effort=high"] });
+  // effort ignored for non-codex
+  assert.deepEqual(modelArgsFor("claude", "sonnet", "high"), { args: ["--model", "sonnet"] });
+  // agy and antigravity alias
+  assert.deepEqual(modelArgsFor("agy", "gemini-2.5-pro"), { args: ["--model", "gemini-2.5-pro"] });
+  assert.deepEqual(modelArgsFor("antigravity", "gemini-2.5-pro"), { args: ["--model", "gemini-2.5-pro"] });
+  assert.deepEqual(modelArgsFor("  AntiGravity  ", "gemini-2.5-pro"), { args: ["--model", "gemini-2.5-pro"] });
+
+  // No model or empty model
+  assert.deepEqual(modelArgsFor("claude"), { args: [] });
+  assert.deepEqual(modelArgsFor("codex", ""), { args: [] });
+  assert.deepEqual(modelArgsFor("agy", "   "), { args: [] });
+
+  // Invalid model -> no flags
+  assert.deepEqual(modelArgsFor("claude", "bad model"), { args: [] });
+
+  // Unknown harness with model set -> no flags and warning
+  const unknown = modelArgsFor("unknown-harness", "some-model");
+  assert.deepEqual(unknown.args, []);
+  assert.match(unknown.warning, /Unknown harness "unknown-harness"/);
+
+  // Unknown harness without model -> no flags, no warning
+  assert.deepEqual(modelArgsFor("unknown-harness"), { args: [] });
+});
+
+test("argvForTask preserves existing behavior when task has no model", () => {
+  assert.deepEqual(argvForTask({ key: "claude" }), ["claude"]);
+  assert.deepEqual(argvForTask({ key: "codex" }), ["codex"]);
+  assert.deepEqual(argvForTask({ key: "antigravity" }), ["agy", "-i"]);
+  assert.deepEqual(argvForTask({ key: "agy" }), ["agy", "-i"]);
+  assert.deepEqual(argvForTask({ key: "gemini" }), ["gemini", "-i"]);
+  assert.deepEqual(argvForTask({ run: ["custom-agent", "--flag"] }), ["custom-agent", "--flag"]);
+
+  // Task without model
+  assert.deepEqual(argvForTask({ key: "claude" }, { id: "t1" }), ["claude"]);
+  assert.deepEqual(argvForTask({ key: "claude" }, { model: "" }), ["claude"]);
+  assert.deepEqual(argvForTask({ key: "claude" }, { model: "   " }), ["claude"]);
+  assert.deepEqual(argvForTask({ key: "claude" }, { model: "invalid model" }), ["claude"]);
+  assert.deepEqual(argvForTask({ key: "antigravity" }, { id: "t1" }), ["agy", "-i"]);
+});
+
+test("argvForTask appends model flags and handles agy -i ordering", () => {
+  // claude
+  assert.deepEqual(argvForTask({ key: "claude" }, { model: "sonnet" }), ["claude", "--model", "sonnet"]);
+  // codex without effort
+  assert.deepEqual(argvForTask({ key: "codex" }, { model: "gpt-5-codex" }), ["codex", "-m", "gpt-5-codex"]);
+  // codex with effort
+  assert.deepEqual(argvForTask({ key: "codex" }, { model: "gpt-5-codex", effort: "high" }), [
+    "codex",
+    "-m",
+    "gpt-5-codex",
+    "-c",
+    "model_reasoning_effort=high",
+  ]);
+  // agy: flags go BEFORE -i
+  assert.deepEqual(argvForTask({ key: "agy" }, { model: "gemini-2.5-pro" }), [
+    "agy",
+    "--model",
+    "gemini-2.5-pro",
+    "-i",
+  ]);
+  // antigravity resolves to agy and places model before -i
+  assert.deepEqual(argvForTask({ key: "antigravity" }, { model: "gemini-2.5-pro" }), [
+    "agy",
+    "--model",
+    "gemini-2.5-pro",
+    "-i",
+  ]);
+  // agy base already with -i
+  assert.deepEqual(argvForTask({ run: ["agy", "-i"] }, { model: "gemini-2.5-pro" }), [
+    "agy",
+    "--model",
+    "gemini-2.5-pro",
+    "-i",
+  ]);
+  // agy base with --prompt-interactive
+  assert.deepEqual(argvForTask({ run: ["agy", "--prompt-interactive"] }, { model: "gemini-2.5-pro" }), [
+    "agy",
+    "--model",
+    "gemini-2.5-pro",
+    "--prompt-interactive",
+  ]);
+  // Unknown harness with model -> no flags
+  assert.deepEqual(argvForTask({ key: "custom" }, { model: "some-model" }), ["custom"]);
+});
+
+test("canonicalPlanId includes model in fallback canonical string", () => {
+  const planA = {
+    tasks: [
+      { id: "t1", request: "build", write_scope: ["src/**"], preferred_harness: "claude", model: "sonnet" },
+    ],
+  };
+  const planB = {
+    tasks: [
+      { id: "t1", request: "build", write_scope: ["src/**"], preferred_harness: "claude", model: "haiku" },
+    ],
+  };
+  const planNoModel = {
+    tasks: [
+      { id: "t1", request: "build", write_scope: ["src/**"], preferred_harness: "claude" },
+    ],
+  };
+
+  assert.notEqual(canonicalPlanId(planA), canonicalPlanId(planB));
+  assert.notEqual(canonicalPlanId(planA), canonicalPlanId(planNoModel));
+  assert.equal(canonicalPlanId(planA), "t1:src/**:claude:sonnet:build");
+  assert.equal(canonicalPlanId(planNoModel), "t1:src/**:claude::build");
+
+  // Plans with explicit planId still use planId
+  assert.equal(canonicalPlanId({ planId: "custom-id", tasks: planA.tasks }), "custom-id");
+});
+
+test("validatePlan and normalizeTask accept and normalize model, effort, and fallback", () => {
+  const goodPlan = {
+    approvedByUser: true,
+    tasks: [
+      {
+        id: "t1",
+        request: "do work",
+        write_scope: ["src/**"],
+        preferred_harness: "claude",
+        model: "  claude-3-7-sonnet-20250219  ",
+        effort: "high", // ignored for claude
+        fallback: ["antigravity", "codex", "claude", "agy"],
+      },
+      {
+        id: "t2",
+        request: "review code",
+        write_scope: ["src/**"],
+        preferred_harness: "codex",
+        model: "gpt-5-codex",
+        effort: "medium",
+        fallback: ["claude"],
+      },
+    ],
+  };
+
+  const res = validatePlan(goodPlan);
+  assert.equal(res.ok, true);
+  assert.equal(res.plan.tasks[0].model, "claude-3-7-sonnet-20250219");
+  assert.equal(res.plan.tasks[0].effort, undefined); // ignored on claude
+  // fallback normalized: antigravity -> agy, duplicate agy removed, claude (preferred) removed
+  assert.deepEqual(res.plan.tasks[0].fallback, ["agy", "codex"]);
+
+  assert.equal(res.plan.tasks[1].model, "gpt-5-codex");
+  assert.equal(res.plan.tasks[1].effort, "medium");
+  assert.deepEqual(res.plan.tasks[1].fallback, ["claude"]);
+
+  // normalizeTask works directly
+  const single = normalizeTask(goodPlan.tasks[1], "claude");
+  assert.equal(single.model, "gpt-5-codex");
+  assert.equal(single.effort, "medium");
+
+  // Empty model trimmed is treated as harness default (undefined)
+  const emptyModel = normalizeTask({ id: "t3", request: "test", write_scope: ["src/**"], model: "   " });
+  assert.equal(emptyModel.model, undefined);
+});
+
+test("validatePlan rejects invalid model names and codex effort", () => {
+  const badModel = {
+    approvedByUser: true,
+    tasks: [
+      {
+        id: "t1",
+        request: "do work",
+        write_scope: ["src/**"],
+        model: "invalid model name",
+      },
+    ],
+  };
+  const resBadModel = validatePlan(badModel);
+  assert.equal(resBadModel.ok, false);
+  assert.match(resBadModel.error, /tasks\[0\]\.model/);
+  assert.match(resBadModel.error, /Must match/);
+
+  const badEffort = {
+    approvedByUser: true,
+    tasks: [
+      {
+        id: "t1",
+        request: "do work",
+        write_scope: ["src/**"],
+        preferred_harness: "codex",
+        effort: "ultra",
+      },
+    ],
+  };
+  const resBadEffort = validatePlan(badEffort);
+  assert.equal(resBadEffort.ok, false);
+  assert.match(resBadEffort.error, /tasks\[0\]\.effort/);
+  assert.match(resBadEffort.error, /one of low, medium, high/);
 });
