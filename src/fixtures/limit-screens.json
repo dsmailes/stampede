@@ -1,0 +1,131 @@
+{
+  "now": "2026-11-12T10:00:00",
+  "positive": [
+    {
+      "name": "Claude usage limit reached with reset time",
+      "harness": "claude",
+      "source": "reconstructed",
+      "screen": "> Implement the limits library\n\n⏺ I'll start by reading the spec.\n\n⏺ Read(~/.herdr/stampede-specs/round-5.md)\n  ⎿  Read 92 lines\n\n  ⎿  Claude usage limit reached. Your limit will reset at 3pm (Europe/London).\n\n      • /upgrade to increase your usage limit.\n\n╭──────────────────────────────────────────────╮\n│ >                                            │\n╰──────────────────────────────────────────────╯\n  ? for shortcuts",
+      "expect": { "kind": "exhausted", "resetLocal": "15:00", "dayOffset": 0 }
+    },
+    {
+      "name": "Claude 5-hour limit with middle-dot reset",
+      "harness": "claude",
+      "source": "reconstructed",
+      "screen": "⏺ Update(src/console.ts)\n  ⎿  Updated src/console.ts with 4 additions\n\n  ⎿  5-hour limit reached ∙ resets 3am\n     /upgrade to increase your usage limit.\n\n╭──────────────────────────────────────────────╮\n│ >                                            │\n╰──────────────────────────────────────────────╯",
+      "expect": { "kind": "exhausted", "resetLocal": "03:00", "dayOffset": 1 }
+    },
+    {
+      "name": "Claude weekly limit with weekday reset",
+      "harness": "claude",
+      "source": "reconstructed",
+      "screen": "⏺ Bash(npm test)\n  ⎿  # pass 214\n\n  ⎿  Weekly limit reached ∙ resets Mon 9am\n     /upgrade to keep using Claude Code.\n\n> ",
+      "expect": { "kind": "exhausted", "resetLocal": "09:00", "weekday": 1 }
+    },
+    {
+      "name": "Claude you've hit your limit",
+      "harness": "claude",
+      "source": "reconstructed",
+      "screen": "⏺ Thinking…\n\n  ⎿  You've hit your limit · resets 4:30pm (Europe/London)\n\n> ",
+      "expect": { "kind": "exhausted", "resetLocal": "16:30", "dayOffset": 0 }
+    },
+    {
+      "name": "Claude legacy epoch format",
+      "harness": "claude",
+      "source": "reconstructed",
+      "screen": "⏺ Working…\n  ⎿  Claude AI usage limit reached|1794470400\n> ",
+      "expect": { "kind": "exhausted", "resetAtMs": 1794470400000 }
+    },
+    {
+      "name": "Codex usage limit with relative retry",
+      "harness": "codex",
+      "source": "reconstructed",
+      "screen": "• Ran npm test\n  └ # pass 214\n\n■ You've hit your usage limit. Upgrade to Pro (https://openai.com/chatgpt/pricing) or try again in 2h 13m.\n\n› Implement {feature}\n\n  ⏎ send   ⌃J newline   ⌃T transcript   ⌃C quit",
+      "expect": { "kind": "exhausted", "resetInMs": 7980000 }
+    },
+    {
+      "name": "Codex usage limit with day and time",
+      "harness": "codex",
+      "source": "reconstructed",
+      "screen": "■ You've hit your usage limit. Try again at 3:45 PM.\n\n› ",
+      "expect": { "kind": "exhausted", "resetLocal": "15:45", "dayOffset": 0 }
+    },
+    {
+      "name": "Codex usage limit has been reached without reset",
+      "harness": "codex",
+      "source": "reconstructed",
+      "screen": "• Explored\n  └ Read limits.js\n\n■ stream error: usage limit has been reached; please try again later\n\n› ",
+      "expect": { "kind": "exhausted", "resetAtMs": null }
+    },
+    {
+      "name": "Codex rate limit reached (throttled)",
+      "harness": "codex",
+      "source": "reconstructed",
+      "screen": "■ stream disconnected before completion: Rate limit reached for gpt-5-codex in organization org-abc on tokens per min (TPM): Limit 30000, Used 29000. Please try again in 20s.\n\n› ",
+      "expect": { "kind": "throttled", "resetInMs": 20000 }
+    },
+    {
+      "name": "Antigravity RESOURCE_EXHAUSTED api error",
+      "harness": "antigravity",
+      "source": "reconstructed",
+      "screen": "✦ I'll update the tests now.\n\n✕ [API Error: {\"error\":{\"code\":429,\"message\":\"Resource has been exhausted (e.g. check quota).\",\"status\":\"RESOURCE_EXHAUSTED\"}}]\n\n> Type your message or @path/to/file",
+      "expect": { "kind": "exhausted", "resetAtMs": null }
+    },
+    {
+      "name": "Antigravity exhausted capacity",
+      "harness": "agy",
+      "source": "reconstructed",
+      "screen": "✦ Running the suite.\n\n✕ [API Error: You have exhausted your capacity on this model. Your quota will reset after 1h30m.]\n\n> Type your message or @path/to/file",
+      "expect": { "kind": "exhausted", "resetInMs": 5400000 }
+    },
+    {
+      "name": "Gemini quota exceeded per minute",
+      "harness": "gemini",
+      "source": "reconstructed",
+      "screen": "✦ Checking files.\n\nQuota exceeded for quota metric 'Gemini 2.5 Pro Requests' and limit 'Requests per minute per user'. Please retry in 45s.\n\n> ",
+      "expect": { "kind": "throttled", "resetInMs": 45000 }
+    }
+  ],
+  "negative": [
+    {
+      "name": "Editor showing harnesses.ts RATE_LIMIT_PATTERNS",
+      "harness": "claude",
+      "screen": "⏺ Read(src/adapters/harnesses.ts)\n  ⎿  Read 40 lines\n\n   189  export const DEFAULT_RATE_LIMIT_COOLDOWN_MS = 60_000;\n   190\n   191  const RATE_LIMIT_PATTERNS = [\n   192    /rate[-_\\s]?limit/i,\n   193    /usage[-_\\s]?limit/i,\n   194    /quota\\s+exceeded/i,\n   195    /too\\s+many\\s+requests/i,\n   196    /you(?:'ve| have)\\s+hit\\s+your\\s+limit/i,\n   197  ];\n   198  // Claude usage limit reached is matched above\n\n> "
+    },
+    {
+      "name": "Diff adding limit phrases",
+      "harness": "codex",
+      "screen": "• Edited src/adapters/harnesses.ts (+3 -1)\n  @@ -191,4 +191,6 @@\n-  /quota\\s+exceeded/i,\n+  /quota\\s+exceeded/i,\n+  // You've hit your usage limit\n+  You've hit your usage limit. Try again in 2h.\n+  Rate limit reached for gpt-5\n| You've hit your usage limit\n\n› "
+    },
+    {
+      "name": "README paragraph about usage limits",
+      "harness": "claude",
+      "screen": "⏺ Read(README.md)\n\n## Usage limits\n\nWhen a worker prints \"Claude usage limit reached\" or 'You've hit your usage limit',\nStampede marks the harness exhausted. A weekly limit reached message is treated the same way.\nThe rate limit handling falls back to another harness if quota exceeded errors occur.\n\n> "
+    },
+    {
+      "name": "Test file mentioning limit phrases",
+      "harness": "agy",
+      "screen": "✦ Reading src/adapters/harnesses.test.ts\n\ntest(\"detects quota exceeded\", () => {\n  const signal = detectRateLimitSignal(\"RESOURCE_EXHAUSTED: quota exceeded\");\n  assert.ok(signal);\n  expect(\"You have exhausted your capacity\").toBeTruthy();\n  const s = `Rate limit reached`;\n});\n# quota exceeded handled above\n\n> "
+    },
+    {
+      "name": "Agent message about adding rate limit handling",
+      "harness": "codex",
+      "screen": "• I added rate limit handling to the coordinator and a usage limit detector for the mod.\n  It now detects when the usage limit has been reached by checking pane output.\n\n› "
+    },
+    {
+      "name": "Claude agent summary mentioning limits",
+      "harness": "claude",
+      "screen": "⏺ Done. I added detection for the \"5-hour limit reached\" banner and the weekly limit.\n  Tests cover \"You've hit your limit\" too.\n\n> "
+    },
+    {
+      "name": "Old limit message scrolled out of the last 25 lines",
+      "harness": "claude",
+      "screen": "  ⎿  Claude usage limit reached. Your limit will reset at 3pm.\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\nline 25\n> "
+    },
+    {
+      "name": "Plain build output",
+      "harness": "codex",
+      "screen": "$ npm run build\nBuild completed successfully.\n"
+    }
+  ]
+}
