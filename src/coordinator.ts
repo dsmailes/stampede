@@ -10,6 +10,7 @@ import type { Store, TaskRecord, HarnessHealthRecord } from "./storage/store.js"
 import { validateDag, topologicalOrder, unsatisfiedDeps } from "./task-graph.js";
 import { scheduleReady, DEFAULT_MAX_CONCURRENCY, type ScheduledLease, type SchedulerOptions } from "./scheduler.js";
 import { detectRateLimitSignal, computeBackoffCooldownMs, normalizeHarnessKind } from "./adapters/harnesses.js";
+import { modelArgsFor } from "./adapters/model-args.js";
 
 export const SHARED_RULES = [
   "You are a worker in an isolated git worktree on your own branch.",
@@ -30,7 +31,14 @@ export interface PlanInput {
   acceptanceCriteria?: string[];
   requiredSkills?: string[];
   risk?: TaskContract["risk"];
+  model?: string;
+  effort?: TaskContract["effort"];
+  fallback?: string[];
 }
+
+// The current SQLite task row predates these plan-only fields. Keep them attached to
+// contracts created in this process until the storage schema is migrated.
+const planOptionsByTask = new Map<string, Pick<TaskContract, "model" | "effort" | "fallback_harnesses">>();
 
 function isTaskContract(x: PlanInput | TaskContract): x is TaskContract {
   return "objective" in x && "write_scope" in x;
@@ -40,7 +48,7 @@ function isTaskContract(x: PlanInput | TaskContract): x is TaskContract {
 export function buildContract(p: PlanInput, harness: string): TaskContract {
   const request = (p.request ?? "").trim();
   const firstLine = (p.title ?? request.split(/\r?\n/)[0] ?? "").trim();
-  return {
+  const contract: TaskContract = {
     id: p.id ?? `t-${randomUUID().slice(0, 8)}`,
     title: firstLine.length > 80 ? firstLine.slice(0, 77) + "..." : firstLine,
     objective: request,
@@ -55,7 +63,12 @@ export function buildContract(p: PlanInput, harness: string): TaskContract {
     preferred_harness: normalizeHarnessKind(p.harness ?? harness),
     required_skills: p.requiredSkills ?? [],
     risk: p.risk ?? "low",
+    ...(p.model !== undefined ? { model: p.model.trim() } : {}),
+    ...(p.effort !== undefined ? { effort: p.effort } : {}),
+    ...(p.fallback !== undefined ? { fallback_harnesses: [...new Set(p.fallback.map(normalizeHarnessKind))].filter((h) => h !== normalizeHarnessKind(p.harness ?? harness)) } : {}),
   };
+  planOptionsByTask.set(contract.id, { model: contract.model, effort: contract.effort, fallback_harnesses: contract.fallback_harnesses });
+  return contract;
 }
 
 /**
@@ -189,7 +202,8 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
     throw new Error(`task '${taskId}' is '${rec.state}', expected 'ready'`);
   }
 
-  const c = preLeased ? preLeased.contract : rec.contract;
+  const stored = preLeased ? preLeased.contract : rec.contract;
+  const c = { ...stored, ...(planOptionsByTask.get(taskId) ?? {}) };
   const harness = preLeased ? preLeased.harness : c.preferred_harness;
   const result = (r: Omit<RunResult, "taskId">): RunResult => ({ taskId, harness, ...r });
 
@@ -262,8 +276,11 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
 
   let started: StartOutcome;
   try {
+    const modelConfig = modelArgsFor(harness, harness === normalizeHarnessKind(c.preferred_harness) ? c.model : undefined, c.effort);
+    if (modelConfig.warning) warn(modelConfig.warning);
     started = await herdr.startAgent({
       name: workerId, kind: harness, paneId: wt.rootPaneId,
+      agentArgs: modelConfig.args,
       trustPolicy: policyFor(o), timeoutMs: o.startTimeoutMs, pollAttempts: 20, pollDelayMs: 750,
     });
   } catch (e) {
@@ -432,7 +449,7 @@ export async function runTasks(d: Deps, o: ConcurrentRunOptions): Promise<Concur
         maxConcurrency,
         availableHarnesses: o.availableHarnesses,
         fallbackHarness: o.fallbackHarness,
-        preferredHarnesses: o.preferredHarnesses,
+        preferredHarnesses: [...new Set([...(o.preferredHarnesses ?? []), ...store.listTasks().flatMap((r) => r.contract.fallback_harnesses ?? [])])],
         allowAutoFallback: o.allowAutoFallback,
         harnessCaps: o.harnessCaps,
         reservedCapacity: o.reservedCapacity,

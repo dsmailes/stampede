@@ -13,6 +13,7 @@ import { createInterface } from "node:readline/promises";
 import { HerdrAdapter, type StartOutcome } from "./adapters/herdr.js";
 import { createGitAdapter, type GitAdapter } from "./adapters/git.js";
 import { HERDR_HARNESS_KINDS, normalizeHarnessKind } from "./adapters/harnesses.js";
+import { isValidModelName } from "./adapters/model-args.js";
 import { Store } from "./storage/store.js";
 import {
   initProject,
@@ -341,6 +342,19 @@ export function validateLeaderPlan(payload: unknown, defaultHarness: string): Le
       "";
     const harness = rawHarness ? normalizeHarnessKind(rawHarness) : defaultHarness;
     const title = typeof t.title === "string" && t.title.trim() ? t.title.trim() : undefined;
+    let model: string | undefined;
+    if (t.model !== undefined) {
+      if (typeof t.model !== "string") return { ok: false, error: `tasks[${i}].model must be a string.` };
+      model = t.model.trim();
+      if (model && !isValidModelName(model)) return { ok: false, error: `tasks[${i}].model is invalid.` };
+    }
+    const effort = t.effort;
+    if (effort !== undefined && !["low", "medium", "high"].includes(String(effort))) return { ok: false, error: `tasks[${i}].effort must be low, medium, or high.` };
+    let fallback: string[] | undefined;
+    if (t.fallback !== undefined) {
+      if (!Array.isArray(t.fallback) || t.fallback.some((h) => typeof h !== "string")) return { ok: false, error: `tasks[${i}].fallback must be an array of harness names.` };
+      fallback = [...new Set(t.fallback.map((h: string) => normalizeHarnessKind(h.trim())).filter((h: string) => h && h !== harness))];
+    }
 
     tasks.push({
       id,
@@ -350,6 +364,9 @@ export function validateLeaderPlan(payload: unknown, defaultHarness: string): Le
       dependsOn,
       validationCommands,
       harness,
+      model,
+      effort: effort as PlanInput["effort"],
+      fallback,
     });
   }
 
@@ -366,11 +383,11 @@ export function buildLeaderPrompt(opts: { leader: string; workers: string[]; mar
     `Follow these rules carefully:`,
     `1. Greet the user briefly and ask what they want to build, refactor, or fix (or clarify their request if they already stated it).`,
     `2. Inspect the repository in read-only mode as needed. Do NOT edit files directly from this Leader tab — workers will execute in isolated git worktrees.`,
-    `3. Propose a clear parallel task breakdown where independent tasks have **disjoint \`write_scope\` globs** (no two parallel tasks may touch the same file) and assign each task a \`preferred_harness\` from [${workerList}].`,
+    `3. Propose a clear parallel task breakdown where independent tasks have **disjoint \`write_scope\` globs** (no two parallel tasks may touch the same file) and assign each task a \`preferred_harness\` from [${workerList}]. Tasks may optionally include \`model\` (for example claude: \"sonnet\", codex: \"gpt-5-codex\"), codex \`effort\` (low|medium|high), and ordered \`fallback\` harness names.`,
     `4. Ask the user to confirm or adjust the plan. Do NOT emit the final marker until the user explicitly approves the plan.`,
     `Never use the reserved planId "EXAMPLE" in a real plan.`,
     `5. Once the user approves, output the handoff marker at the very end of your message on a single line with valid JSON (include a unique planId like "round-1"):`,
-    `${opts.marker} {"planId":"EXAMPLE","title":"Short summary","approvedByUser":true,"tasks":[{"id":"example-task","title":"Task 1","request":"Detailed instructions for worker 1","write_scope":["src/foo/**"],"depends_on":[],"preferred_harness":"${opts.workers[0] ?? opts.leader}"}]}`,
+    `${opts.marker} {"planId":"EXAMPLE","title":"Short summary","approvedByUser":true,"tasks":[{"id":"example-task","title":"Task 1","request":"Detailed instructions for worker 1","write_scope":["src/foo/**"],"depends_on":[],"preferred_harness":"${opts.workers[0] ?? opts.leader}","model":"sonnet","effort":"medium","fallback":["codex"]}]}`,
     ``,
     `6. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
     `   - Stampede will automatically launch worker terminals named "<task-id> (<harness>)".`,

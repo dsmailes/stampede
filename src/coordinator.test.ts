@@ -43,6 +43,16 @@ function setup(over?: Parameters<typeof fakes>[0]) {
   planTask(store, { request: "add a", writeScope: ["src/**"], id: "t1" }, "codex");
   return { store, ...f };
 }
+
+test("coordinator: plan model fields reach contract and agent start args", async () => {
+  let startOptions: Record<string, unknown> | undefined;
+  const store = new Store(":memory:");
+  const f = fakes({ herdr: { startAgent: async (o: Record<string, unknown>) => { startOptions = o; return { status: "started", name: o.name, attempts: [String(o.name)], trustAccepted: true, raw: {} }; } } });
+  const c = planTask(store, { request: "work", writeScope: ["src/**"], id: "model-task", harness: "codex", model: "gpt-5", effort: "high", fallback: ["antigravity", "agy"] }, "codex");
+  assert.deepEqual(c.fallback_harnesses, ["agy"]);
+  await runTask({ store, herdr: f.herdr, git: f.git }, "model-task", { repo: "/repo" });
+  assert.deepEqual(startOptions?.agentArgs, ["-m", "gpt-5", "-c", "model_reasoning_effort=high"]);
+});
 const opts = { repo: "/repo", cleanupOnVerified: true };
 const states = (s: Store) => s.listEvents("t1").map((e) => e.to_state);
 

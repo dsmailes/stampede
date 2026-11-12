@@ -95,6 +95,13 @@ test("console: validateLeaderPlan rejects unapproved plans or missing write_scop
   assert.equal(missingScope.ok, false);
 });
 
+test("console: validateLeaderPlan normalizes optional model, effort, and fallback fields", () => {
+  const check = validateLeaderPlan({ approvedByUser: true, tasks: [{ request: "work", write_scope: ["src/**"], preferred_harness: "claude", model: " sonnet ", effort: "high", fallback: ["antigravity", "agy", "claude"] }] }, "claude");
+  assert.equal(check.ok, true);
+  if (check.ok) assert.deepEqual({ model: check.plan.tasks[0]!.model, effort: check.plan.tasks[0]!.effort, fallback: check.plan.tasks[0]!.fallback }, { model: "sonnet", effort: "high", fallback: ["agy"] });
+  assert.equal(validateLeaderPlan({ approvedByUser: true, tasks: [{ request: "work", write_scope: ["src/**"], model: "bad model" }] }, "claude").ok, false);
+});
+
 test("console: loginHarnesses opens tabs in Herdr, auto-closes already-ready harnesses, and waits on interactive login when needed", async () => {
   const installedHooks: string[] = [];
   const createdTabs: string[] = [];

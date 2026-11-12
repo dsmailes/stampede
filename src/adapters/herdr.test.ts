@@ -136,6 +136,13 @@ test("startAgent default policy does not send keys (trust_required)", async () =
   assert.ok(!calls.some((c) => c[1] === "send-keys"));
 });
 
+test("startAgent appends agent args after --", async () => {
+  const { calls, adapter } = mock((a) => a[1] === "start" ? ok({ result: { type: "agent_started" } }) : ok({ result: { agent_status: "idle" } }));
+  const r = await adapter.startAgent({ name: "w1", kind: "codex", paneId: "p", agentArgs: ["-m", "gpt-5", "-c", "model_reasoning_effort=high"], pollDelayMs: 0 });
+  assert.equal(r.status, "started");
+  assert.deepEqual(calls[0], ["agent", "start", "w1", "--kind", "codex", "--pane", "p", "--", "-m", "gpt-5", "-c", "model_reasoning_effort=high"]);
+});
+
 test("startAgent accepts trust via injected policy for claude-style dialog", async () => {
   let reads = 0;
   const { calls, adapter } = mock((a) => {

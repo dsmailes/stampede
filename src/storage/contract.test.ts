@@ -13,6 +13,13 @@ test("accepts a good contract and a good set", () => {
   assert.deepEqual(validate([good(), good({ id: "t2", depends_on: ["t1"] })]), []);
 });
 
+test("validates optional model plan fields", () => {
+  assert.deepEqual(validate(good({ model: " gpt-5", effort: "medium", fallback_harnesses: ["agy"] })), []);
+  assert.ok(validate(good({ model: "bad model" })).length > 0);
+  assert.ok(validate(good({ effort: "extreme" as never })).length > 0);
+  assert.ok(validate(good({ fallback_harnesses: [" "] })).length > 0);
+});
+
 test("rejects duplicate ids", () => {
   assert.match(validate([good(), good()]).join("\n"), /duplicate id/);
 });
