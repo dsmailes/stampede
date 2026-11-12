@@ -183,26 +183,82 @@ export function findScopeOverlaps(tasks) {
   return result;
 }
 
+export const HARNESS_ALIASES = Object.freeze({
+  antigravity: "agy",
+});
+
+export function normalizeHarnessKind(name) {
+  if (typeof name !== "string") return "";
+  const k = name.trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(HARNESS_ALIASES, k) ? HARNESS_ALIASES[k] : k;
+}
+
+const MODEL_NAME_RE = /^[A-Za-z0-9._:/-]{1,80}$/;
+
+export function isValidModelName(s) {
+  return typeof s === "string" && MODEL_NAME_RE.test(s);
+}
+
+export function modelArgsFor(harness, model, effort) {
+  if (typeof model !== "string") return { args: [] };
+  const m = model.trim();
+  if (!m || !isValidModelName(m)) return { args: [] };
+
+  const norm = normalizeHarnessKind(harness);
+  if (norm === "claude") {
+    return { args: ["--model", m] };
+  }
+  if (norm === "codex") {
+    const args = ["-m", m];
+    if (typeof effort === "string") {
+      const eff = effort.trim().toLowerCase();
+      if (eff === "low" || eff === "medium" || eff === "high") {
+        args.push("-c", `model_reasoning_effort=${eff}`);
+      }
+    }
+    return { args };
+  }
+  if (norm === "agy") {
+    return { args: ["--model", m] };
+  }
+  return {
+    args: [],
+    warning: `Unknown harness "${harness}"; ignoring model flag`,
+  };
+}
+
 export function canonicalPlanId(plan) {
   if (typeof plan?.planId === "string" && plan.planId.trim()) return plan.planId.trim();
   return (plan?.tasks || []).map((t) => {
     const id = (t.id || "").trim(), scope = (t.write_scope || []).slice().sort().join(",");
     const req = (t.request || t.description || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
     const harness = (t.preferred_harness || t.harness || "").trim();
-    return `${id}:${scope}:${harness}:${req}`;
+    const model = (t.model || "").trim();
+    return `${id}:${scope}:${harness}:${model}:${req}`;
   }).join("||");
 }
 
+const HARNESS_MODEL_EXAMPLES = {
+  claude: "sonnet",
+  codex: "gpt-5-codex",
+  agy: "gemini-2.5-pro",
+  antigravity: "gemini-2.5-pro",
+  gemini: "gemini-2.5-pro",
+};
+
 export function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
   const wList = workerKeys.join(", ");
+  const modelExamples = workerKeys.length
+    ? workerKeys.map((w) => `${w} ${HARNESS_MODEL_EXAMPLES[w] ?? "default"}`).join(", ")
+    : "claude sonnet, codex gpt-5-codex";
   const lines = [
     `You are the Stampede Leader (${leaderKey}) coordinating a parallel multi-harness coding stampede in Herdr.`,
     `Available parallel worker harnesses: ${wList}.`, ``, `Follow these steps:`,
     `1. Inspect the repository in read-only mode (do not edit files in this Leader tab).`,
-    `2. Propose a parallel task breakdown where independent tasks have disjoint write_scope globs and assign each task a preferred_harness from [${wList}].`,
+    `2. Propose a parallel task breakdown where independent tasks have disjoint write_scope globs and assign each task a preferred_harness from [${wList}]. Tasks can optionally specify "model" (e.g. ${modelExamples}), "effort" (codex only: low|medium|high), and "fallback" (ordered alternative harnesses).`,
     `3. Ask the user to confirm or adjust the plan. Do NOT emit the handoff marker until the user explicitly approves.`,
     `4. Once approved, prefer writing the plan JSON to .stampede/plan-<planId>.json in the repository, then emit the marker on one line: ${marker} @.stampede/plan-<planId>.json. The file must be inside the repository or ~/.herdr. Inline markers must fit on one screen (under ~40 lines) and must not contain backslashes because Markdown rendering strips them.`,
-    `An optional "isolation" plan field may be "tabs" or "worktrees".`,
+    `An optional "isolation" plan field may be "tabs" or "worktrees". Tasks may include optional "model" and "fallback".`,
     `Format example only: never use planId "${EXAMPLE_PLAN_ID}" or task id "example-task" (Stampede ignores planId ${EXAMPLE_PLAN_ID}):`,
     `${marker} {"planId":"${EXAMPLE_PLAN_ID}","title":"Short summary","approvedByUser":true,"tasks":[{"id":"example-task","title":"Example task","request":"Detailed instructions for the worker","write_scope":["src/foo/**"],"preferred_harness":"${workerKeys[0] ?? leaderKey}"}]}`,
     ``, `5. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
@@ -223,10 +279,158 @@ export function buildWorkerPrompt(task, baseBranch, sameCheckout) {
   if (sameCheckout) return [`You are a Stampede Worker executing task "${task.id}" (${task.title || task.id}).`, `Rules:`, `- Edit ONLY files matching your write_scope: ${scope}`, `- Do not touch files owned by other parallel workers.`, `- Do not commit, push, or switch branches: other workers share this checkout, so the owner commits at the end.`, ``, `Task instructions:`, task.request].join("\n");
   return [`You are a Stampede Worker executing task "${task.id}" (${task.title || task.id}) in an isolated Git worktree on branch stampede/${task.id} (base: ${baseBranch}).`, `Rules:`, `- Edit ONLY files matching your write_scope: ${scope}`, `- Do not switch branches, push, or touch other worktrees.`, `- When finished, run git add and git commit on this branch with a clear commit message, then summarize your changes.`, ``, `Task instructions:`, task.request].join("\n");
 }
-export function argvForTask(agentObj) {
+
+export function normalizeTask(raw, defaultHarness = "claude", index = 0) {
+  if (!raw || typeof raw !== "object") {
+    throw new Error(`tasks[${index}] must be an object.`);
+  }
+  const prefix = `tasks[${index}]`;
+  const id = typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : undefined;
+  if (id && !/^[a-zA-Z0-9._-]+$/.test(id)) {
+    throw new Error(`${prefix}.id "${id}" must match /^[a-zA-Z0-9._-]+$/.`);
+  }
+
+  const request =
+    (typeof raw.request === "string" && raw.request.trim()) ||
+    (typeof raw.user_request === "string" && raw.user_request.trim()) ||
+    (typeof raw.description === "string" && raw.description.trim()) ||
+    "";
+  if (!request) {
+    throw new Error(`${prefix} is missing a non-empty "request" string.`);
+  }
+
+  const rawScope = raw.write_scope ?? raw.writeScope;
+  const writeScope = Array.isArray(rawScope)
+    ? rawScope.filter((s) => typeof s === "string" && s.trim().length > 0).map((s) => s.trim())
+    : [];
+  if (writeScope.length === 0) {
+    throw new Error(`${prefix} must specify a non-empty "write_scope" array of file/glob paths.`);
+  }
+
+  const rawHarness =
+    (typeof raw.preferred_harness === "string" && raw.preferred_harness.trim()) ||
+    (typeof raw.harness === "string" && raw.harness.trim()) ||
+    "";
+  const preferredHarness = rawHarness ? normalizeHarnessKind(rawHarness) : defaultHarness;
+
+  let model;
+  if (typeof raw.model === "string") {
+    const trimmed = raw.model.trim();
+    if (trimmed) {
+      if (!isValidModelName(trimmed)) {
+        throw new Error(`${prefix}.model "${raw.model}" is invalid. Must match /^[A-Za-z0-9._:/-]{1,80}$/.`);
+      }
+      model = trimmed;
+    }
+  } else if (raw.model !== undefined && raw.model !== null) {
+    throw new Error(`${prefix}.model "${raw.model}" is invalid. Must match /^[A-Za-z0-9._:/-]{1,80}$/.`);
+  }
+
+  let effort;
+  if (typeof raw.effort === "string") {
+    const eff = raw.effort.trim().toLowerCase();
+    if (preferredHarness === "codex") {
+      if (eff === "low" || eff === "medium" || eff === "high") {
+        effort = eff;
+      } else {
+        throw new Error(`${prefix}.effort "${raw.effort}" must be one of low, medium, high.`);
+      }
+    }
+  } else if (raw.effort !== undefined && raw.effort !== null && preferredHarness === "codex") {
+    throw new Error(`${prefix}.effort "${raw.effort}" must be one of low, medium, high.`);
+  }
+
+  const rawFallback = raw.fallback ?? raw.fallback_harnesses ?? raw.fallbackHarnesses;
+  let fallback;
+  if (Array.isArray(rawFallback)) {
+    const list = [];
+    const seen = new Set();
+    for (const item of rawFallback) {
+      if (typeof item === "string" && item.trim()) {
+        const norm = normalizeHarnessKind(item);
+        if (norm && norm !== preferredHarness && !seen.has(norm)) {
+          seen.add(norm);
+          list.push(norm);
+        }
+      }
+    }
+    fallback = list;
+  } else if (rawFallback !== undefined && rawFallback !== null) {
+    throw new Error(`${prefix}.fallback must be an array of harness names.`);
+  }
+
+  return {
+    ...(id ? { id } : {}),
+    ...(typeof raw.title === "string" && raw.title.trim() ? { title: raw.title.trim() } : {}),
+    request,
+    write_scope: writeScope,
+    preferred_harness: preferredHarness,
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(fallback !== undefined ? { fallback } : {}),
+    ...(Array.isArray(raw.depends_on) ? { depends_on: raw.depends_on } : (Array.isArray(raw.dependsOn) ? { depends_on: raw.dependsOn } : {})),
+    ...(Array.isArray(raw.validation_commands) ? { validation_commands: raw.validation_commands } : (Array.isArray(raw.validationCommands) ? { validation_commands: raw.validationCommands } : {})),
+  };
+}
+
+export function validatePlan(payload, defaultHarness = "claude") {
+  if (!payload || typeof payload !== "object") {
+    return { ok: false, error: "Payload must be a JSON object." };
+  }
+  if (payload.approvedByUser !== true) {
+    return { ok: false, error: "approvedByUser must be true after explicit user confirmation." };
+  }
+  if (!Array.isArray(payload.tasks) || payload.tasks.length === 0) {
+    return { ok: false, error: "tasks must be a non-empty array of task objects." };
+  }
+
+  const seenIds = new Set();
+  const tasks = [];
+  for (let i = 0; i < payload.tasks.length; i++) {
+    try {
+      const task = normalizeTask(payload.tasks[i], defaultHarness, i);
+      if (task.id) {
+        if (seenIds.has(task.id)) {
+          return { ok: false, error: `Duplicate task id "${task.id}".` };
+        }
+        seenIds.add(task.id);
+      }
+      tasks.push(task);
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
+  const title = typeof payload.title === "string" && payload.title.trim() ? payload.title.trim() : "Stampede Plan";
+  return { ok: true, plan: { ...payload, title, tasks } };
+}
+
+export const validateLeaderPlan = validatePlan;
+
+export function argvForTask(agentObj, task) {
   const base = Array.isArray(agentObj?.run) && agentObj.run.length ? [...agentObj.run] : [agentObj?.key === "antigravity" ? "agy" : (agentObj?.key || "claude")];
   if (base[0] === "antigravity") base[0] = "agy";
   const bin = (base[0] || "").split("/").pop();
-  if ((bin === "agy" || agentObj?.key === "antigravity" || bin === "gemini" || agentObj?.key === "gemini") && !base.includes("-i") && !base.includes("--prompt-interactive")) base.push("-i");
+
+  const model = typeof task?.model === "string" ? task.model.trim() : "";
+  if (model && isValidModelName(model)) {
+    const rawHarness = agentObj?.key || bin || "";
+    const harness = normalizeHarnessKind(rawHarness);
+    const { args } = modelArgsFor(harness, model, task?.effort);
+    if (args && args.length > 0) {
+      const iIdx = base.indexOf("-i");
+      const piIdx = base.indexOf("--prompt-interactive");
+      const insertAt = iIdx !== -1 ? iIdx : (piIdx !== -1 ? piIdx : -1);
+      if (insertAt !== -1) {
+        base.splice(insertAt, 0, ...args);
+      } else {
+        base.push(...args);
+      }
+    }
+  }
+
+  if ((bin === "agy" || agentObj?.key === "antigravity" || bin === "gemini" || agentObj?.key === "gemini") && !base.includes("-i") && !base.includes("--prompt-interactive")) {
+    base.push("-i");
+  }
   return base;
 }
