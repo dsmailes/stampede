@@ -62,6 +62,25 @@ const SETUP_KEY = "stampede.setup";
 const store = { get: (key) => shared(key), set: (key, value) => setShared(key, value) };
 /** How long a resolved plan file result is reused before reading the file again. */
 const PLAN_FILE_CACHE_MS = 10000;
+/** Every awaited hc/exec/readTextFile on the poll and plan-resolve path gives up after this. */
+const IO_TIMEOUT_MS = 20000;
+/** A reading/dispatching guard older than this is cleared (with a warning) on the next poll. */
+const GUARD_STALE_MS = 60000;
+/** pollRun records why it skipped a read at most this often, so the store is not rewritten every tick. */
+const SKIP_RECORD_MS = 10000;
+
+/**
+ * Rejects with a clear message when `promise` has not settled after `ms` (the mod runtime has no
+ * setTimeout; cx.sleep is the timer). The underlying call is not cancelled, only no longer awaited.
+ */
+function withTimeout(cx, promise, what, ms = IO_TIMEOUT_MS) {
+  if (!cx?.sleep) return promise;
+  const timeout = cx.sleep(ms).then(() => {
+    throw new Error(`${what} did not finish within ${Math.round(ms / 1000)} s`);
+  });
+  timeout.catch(() => {});
+  return Promise.race([promise, timeout]);
+}
 
 function isLivePhase(phase) {
   return phase === "planning" || phase === "running";
@@ -81,6 +100,22 @@ function cleanPlanRef(ref) {
   const r = String(ref ?? "").replace(/^[`'"]+/, "").replace(/[`'".,;:)\]]+$/, "");
   if (!r || /[<>]/.test(r)) return null;
   return r;
+}
+
+/**
+ * What the run remembers of a marker it has seen but not dispatched (pendingMarker), so it can retry it
+ * after the marker scrolls off a working Leader's screen. File markers keep their ref candidates;
+ * inline ones keep the plan text. `key` identifies the marker.
+ */
+function pendingMemo(found) {
+  if (found.status === "file") {
+    const ref = cleanPlanRef(found.ref);
+    if (!ref) return null;
+    const refs = Array.isArray(found.refs) && found.refs.length ? found.refs : [found.ref];
+    return { ref, refs, key: markerKey(`@${refs.join("|")}`) };
+  }
+  const text = found.status === "ok" ? JSON.stringify(found.plan) : found.status === "unreadable" ? String(found.snippet ?? "") : "";
+  return text ? { text, key: markerKey(text) } : null;
 }
 
 /** Step 7: told to a Leader whose folder is not a git repo, so its plans set "repo". */
@@ -343,8 +378,9 @@ export default class StampedeMod extends View {
     this.statusMsg = "";
     this.busy = false;
     // Per-run guards (this view only); the shared run record carries the cross-view guards.
-    this.dispatching = new Set();
-    this.reading = new Set();
+    // runId -> start time (ms); released in finally, and cleared by pollRun once older than GUARD_STALE_MS.
+    this.dispatching = new Map();
+    this.reading = new Map();
     this.planFileCache = {}; // `${runId}:${ref}` -> { at, result }
     this.remoteHomes = {}; // machine -> home folder on that machine
     // Start/adopt waiting on the "Replace the run in this space?" confirm.
@@ -899,30 +935,76 @@ export default class StampedeMod extends View {
     if (runs.some((r) => r.phase === "running" && r.tasks?.length)) cx.notify();
   }
 
+  /** Clears a reading/dispatching guard that has been held too long (a call that never settled). */
+  expireStaleGuards(runId) {
+    const now = Date.now();
+    for (const [name, guard] of [["reading", this.reading], ["dispatching", this.dispatching]]) {
+      const since = guard.get(runId);
+      if (since != null && now - since > GUARD_STALE_MS) {
+        warn(`run ${runId}: clearing the "${name}" guard held for ${Math.round((now - since) / 1000)} s`);
+        guard.delete(runId);
+      }
+    }
+  }
+
+  /** Releases a guard only if it is still the one this caller took (a stale one may have been replaced). */
+  releaseGuard(guard, runId, since) {
+    if (guard.get(runId) === since) guard.delete(runId);
+  }
+
+  /** Notes on the run why this poll did not read the Leader (at most once per SKIP_RECORD_MS). */
+  recordSkip(runId, reason) {
+    const fresh = getRun(store, runId);
+    if (!fresh || !isLivePhase(fresh.phase)) return;
+    const last = fresh.lastRead ?? {};
+    const now = Date.now();
+    if (last.skippedAt && now - last.skippedAt < SKIP_RECORD_MS) return;
+    putRun(store, { ...fresh, lastRead: { ...last, skipped: reason, skippedAt: now } });
+  }
+
   pollRun(initial, cx) {
     const runId = initial.id;
-    if (this.dispatching.has(runId) || this.reading.has(runId)) return;
+    this.expireStaleGuards(runId);
+    if (this.dispatching.has(runId)) return this.recordSkip(runId, "dispatching");
+    if (this.reading.has(runId)) return this.recordSkip(runId, "read in progress");
     const r = this.captureLeaderTerminal(initial);
     // Guard: never dispatch a new round while any worker from the current round is still actively working
-    if (this.hasRunningWorkers(r)) return;
+    if (this.hasRunningWorkers(r)) return this.recordSkip(runId, "worker running");
     const termAddr = this.leaderTerminalOf(r);
-    if (!termAddr) return;
+    if (!termAddr) return this.recordSkip(runId, "no leader terminal");
 
-    this.reading.add(runId);
+    const since = Date.now();
+    this.reading.set(runId, since);
     cx.spawn(async (cx) => {
       let dispatch = null;
       try {
-        const res = await hc(["read", "--lines", "300", termAddr]);
-        if (res.code !== 0) return;
-        const text = res.stdout ?? "";
+        const res = await withTimeout(cx, hc(["read", "--json", "--lines", "300", termAddr]), `hc read of the Leader (${termAddr})`);
+        if (res.code !== 0) {
+          warn(`hc read of the Leader of run ${runId} failed:`, (res.stderr ?? res.stdout ?? "").trim());
+          this.recordSkip(runId, "Leader read failed");
+          return;
+        }
+        let text = res.stdout ?? "";
+        let complete = null;
+        try {
+          const parsed = JSON.parse(text);
+          if (parsed && typeof parsed.text === "string") {
+            text = parsed.text;
+            complete = parsed.complete !== false;
+          }
+        } catch {}
         const lineCount = text ? text.split(/\r?\n/).length : 0;
-        const leaderBusy = (typeof agents === "function" ? agents() : []).find((a) => a.address === termAddr)?.status === "working";
-        const outcome = await this.interpretMarker(r, text, leaderBusy);
+        const agentBusy = (typeof agents === "function" ? agents() : []).find((a) => a.address === termAddr)?.status === "working";
+        // complete false: hc only gave the visible screen because the Leader is working.
+        const leaderBusy = agentBusy || complete === false;
+        const outcome = await this.readMarker(r, text, leaderBusy, cx);
 
         // Read-modify-write without awaiting, so other writers are not clobbered.
         const fresh = getRun(store, runId);
         if (!fresh || !isLivePhase(fresh.phase)) return;
         const next = recordRead(fresh, { at: Date.now(), lines: lineCount, markerStatus: outcome.status });
+        next.lastRead = { ...next.lastRead, complete };
+        if (outcome.pendingMarker !== undefined) next.pendingMarker = outcome.pendingMarker;
         // A worker-repo refusal (set by dispatchWorkers) stays while the Leader still shows that plan.
         const repoIssue = fresh.markerIssue?.kind === "repo" && outcome.plan && fresh.markerIssue.planId === outcome.planId ? fresh.markerIssue : null;
         next.markerIssue = outcome.issue ?? repoIssue;
@@ -941,9 +1023,9 @@ export default class StampedeMod extends View {
         putRun(store, next);
         if (outcome.plan) dispatch = outcome;
       } catch (e) {
-        warn(`reading the Leader of run ${runId} failed:`, String(e));
+        warn(`reading the Leader of run ${runId} failed:`, String(e?.message ?? e));
       } finally {
-        this.reading.delete(runId);
+        this.releaseGuard(this.reading, runId, since);
       }
       if (dispatch) {
         try {
@@ -957,27 +1039,72 @@ export default class StampedeMod extends View {
   }
 
   /**
+   * The marker on the Leader's screen, or the run's remembered pendingMarker when the screen shows no
+   * new one (it scrolled off while the Leader kept working). Returns interpretMarker's outcome plus
+   * `pendingMarker`: the value to store (null clears it; undefined leaves it as is).
+   */
+  async readMarker(r, text, leaderBusy, cx) {
+    const pending = r.pendingMarker ?? null;
+    const found = extractPlanMarker(text, r.marker);
+    let onScreen = null;
+    if (found.status !== "none") {
+      onScreen = { found, outcome: await this.interpretMarker(r, found, leaderBusy, cx), memo: pendingMemo(found) };
+      // A marker Stampede still has to act on: remember it (replacing an older one).
+      if (!onScreen.outcome.settled) {
+        const memo = onScreen.memo;
+        const keep = memo && pending && pending.key === memo.key ? pending.firstSeen : Date.now();
+        return { ...onScreen.outcome, pendingMarker: this.pendingAfter(memo ? { ...memo, firstSeen: keep } : null, onScreen.outcome, leaderBusy) };
+      }
+      if (pending && onScreen.memo?.key === pending.key) return { ...onScreen.outcome, pendingMarker: null };
+    }
+    if (!pending) return onScreen ? onScreen.outcome : { status: "none" };
+    // No new marker on screen: retry the remembered one.
+    const retryFound = pending.ref
+      ? { status: "file", ref: pending.ref, refs: Array.isArray(pending.refs) ? pending.refs : [pending.ref] }
+      : extractPlanMarker(`${r.marker} ${pending.text ?? ""}`, r.marker);
+    const outcome = await this.interpretMarker(r, retryFound, leaderBusy, cx);
+    if (outcome.settled) return { ...(onScreen ? onScreen.outcome : { status: "none" }), pendingMarker: null };
+    return { ...outcome, pendingMarker: this.pendingAfter(pending, outcome, leaderBusy) };
+  }
+
+  /** pendingMarker after an outcome: cleared once reported unreadable while the Leader is idle. */
+  pendingAfter(memo, outcome, leaderBusy) {
+    if (!memo) return null;
+    if (!leaderBusy && outcome.status === "unreadable" && outcome.issue) return null;
+    return memo;
+  }
+
+  /**
    * Turns the Leader's screen into { status, plan?, planId?, issue? }. An issue is shown as a red
    * row; issue.notify asks for one notification per markerKey. While the Leader is still working,
    * an unreadable marker may just be half-printed, so it is not reported yet.
+   * `found` is extractPlanMarker's result; a file marker's `refs` (wrapped-path candidates, longest
+   * first) are tried in order and the first that resolves and parses wins. `settled: true` means there
+   * is nothing left to do for this marker (placeholder, reserved example, already dispatched).
    */
-  async interpretMarker(r, text, leaderBusy) {
-    let found = extractPlanMarker(text, r.marker);
+  async interpretMarker(r, found, leaderBusy, cx) {
     let plan = null;
     let source = "inline";
     if (found.status === "file") {
-      const ref = cleanPlanRef(found.ref);
-      if (!ref) return { status: "none" };
-      const resolved = await this.resolvePlanRef(r, ref);
-      if (!resolved.ok) {
+      const refs = [...new Set((Array.isArray(found.refs) && found.refs.length ? found.refs : [found.ref]).map(cleanPlanRef).filter(Boolean))];
+      if (!cleanPlanRef(found.ref) || !refs.length) return { status: "none", settled: true };
+      let firstError = null;
+      for (const ref of refs) {
+        const resolved = await this.resolvePlanRef(r, ref, cx);
+        if (resolved.ok) {
+          plan = resolved.plan;
+          source = `@${ref}`;
+          break;
+        }
+        firstError ??= `@${ref}: ${resolved.error}`;
+      }
+      if (!plan) {
         if (leaderBusy) return { status: "file" };
         return {
           status: "unreadable",
-          issue: { message: "Plan marker found but unreadable (plan file).", detail: `@${ref}: ${resolved.error}`, key: markerKey(ref), notify: true },
+          issue: { message: "Plan marker found but unreadable (plan file).", detail: firstError, key: markerKey(refs[0]), notify: true },
         };
       }
-      plan = resolved.plan;
-      source = `@${ref}`;
     } else if (found.status === "ok") {
       plan = found.plan;
     } else if (found.status === "unreadable") {
@@ -988,7 +1115,7 @@ export default class StampedeMod extends View {
         issue: { message: "Plan marker found but unreadable (truncated or invalid JSON).", detail: snippet, key: markerKey(found.snippet ?? ""), notify: true },
       };
     } else {
-      return { status: found.status };
+      return { status: found.status, settled: true };
     }
 
     if (!plan || plan.approvedByUser !== true || !Array.isArray(plan.tasks) || plan.tasks.length === 0) {
@@ -998,7 +1125,7 @@ export default class StampedeMod extends View {
       };
     }
     const planId = canonicalPlanId(plan);
-    if (isReservedExample(plan, planId)) return { status: found.status };
+    if (isReservedExample(plan, planId)) return { status: found.status, settled: true };
     const repoCheck = normalizePlanRepo(plan.repo);
     if (!repoCheck.ok) {
       return {
@@ -1012,30 +1139,33 @@ export default class StampedeMod extends View {
       plan = rest;
     }
     const dispatchedIds = Array.isArray(r.dispatchedPlanIds) ? r.dispatchedPlanIds : [];
-    if (dispatchedIds.includes(planId)) return { status: found.status };
+    if (dispatchedIds.includes(planId)) return { status: found.status, settled: true };
     return { status: found.status, plan, planId };
   }
 
   /** resolvePlanFile with readFile/realpath built on the run's machine (cached briefly). */
-  async resolvePlanRef(r, ref) {
+  async resolvePlanRef(r, ref, cx) {
     const key = `${r.id}:${ref}`;
     const cached = this.planFileCache[key];
     if (cached && Date.now() - cached.at < PLAN_FILE_CACHE_MS) return cached.result;
     const on = r.machine ?? null;
     let result;
     try {
-      const userHome = await this.homeOn(on);
+      const userHome = await this.homeOn(on, cx);
       const herdrDir = `${userHome.replace(/\/+$/, "")}/.herdr`;
       result = await resolvePlanFile(ref, {
         repo: r.repo,
         home: userHome,
         readFile: async (path) => {
-          const text = await readTextFile(path, { on });
+          // Only ever read a regular file: a directory (a wrapped path cut at a "/") or a missing path is an error.
+          const isFile = await withTimeout(cx, exec("test", ["-f", path], { cwd: r.repo, on, timeout: IO_TIMEOUT_MS }), `checking ${path}`);
+          if (isFile.code !== 0) throw new Error(`Plan path is not a regular file: ${path}`);
+          const text = await withTimeout(cx, readTextFile(path, { on }), `reading ${path}`);
           if (text == null) throw new Error(`Plan file not found: ${path}`);
           return text;
         },
         realpath: async (path) => {
-          const res = await exec("realpath", [path], { cwd: r.repo, on });
+          const res = await withTimeout(cx, exec("realpath", [path], { cwd: r.repo, on, timeout: IO_TIMEOUT_MS }), `realpath ${path}`);
           if (res.code === 0 && res.stdout.trim()) return res.stdout.trim();
           // A missing ~/.herdr only means nothing is allowed there; it must not fail repo files.
           if (path === herdrDir) return herdrDir;
@@ -1049,10 +1179,10 @@ export default class StampedeMod extends View {
     return result;
   }
 
-  async homeOn(machine) {
+  async homeOn(machine, cx = null) {
     if (!machine) return home();
     if (this.remoteHomes[machine]) return this.remoteHomes[machine];
-    const res = await exec("printenv", ["HOME"], { on: machine });
+    const res = await withTimeout(cx, exec("printenv", ["HOME"], { on: machine, timeout: IO_TIMEOUT_MS }), `finding the home folder on ${machine}`);
     const h = res.code === 0 ? res.stdout.trim() : "";
     if (!h) throw new Error(`Could not find the home folder on ${machine}`);
     this.remoteHomes[machine] = h;
@@ -1073,36 +1203,30 @@ export default class StampedeMod extends View {
     // Double check: refuse if workers from current round are actively working
     if (this.hasRunningWorkers(current)) return;
 
-    this.dispatching.add(runId);
-    let place;
+    const since = Date.now();
+    this.dispatching.set(runId, since);
     try {
-      place = await this.resolveDispatchRepo(current, plan, planId, cx);
-    } catch (e) {
-      place = { ok: false, reason: `could not check the worker repository: ${String(e?.message ?? e)}` };
-      this.refuseDispatch(runId, planId, place.reason);
-    }
-    if (!place.ok) {
-      this.dispatching.delete(runId);
-      cx.notify();
-      return;
-    }
-    // Re-read after the git checks; the record may have moved on.
-    const latestBefore = getRun(store, runId);
-    if (!latestBefore || !isLivePhase(latestBefore.phase)) {
-      this.dispatching.delete(runId);
-      return;
-    }
-    // The resolved repo is this round's repo; a plan "repo" also becomes the run's repo for later rounds.
-    const latestIds = Array.isArray(latestBefore.dispatchedPlanIds) ? latestBefore.dispatchedPlanIds : [];
-    if (latestIds.includes(planId)) {
-      this.dispatching.delete(runId);
-      return;
-    }
-    const current2 = place.source === "plan" ? { ...latestBefore, repo: place.repo, repoName: place.repoName } : latestBefore;
-    try {
+      let place;
+      try {
+        place = await this.resolveDispatchRepo(current, plan, planId, cx);
+      } catch (e) {
+        place = { ok: false, reason: `could not check the worker repository: ${String(e?.message ?? e)}` };
+        this.refuseDispatch(runId, planId, place.reason);
+      }
+      if (!place.ok) {
+        cx.notify();
+        return;
+      }
+      // Re-read after the git checks; the record may have moved on.
+      const latestBefore = getRun(store, runId);
+      if (!latestBefore || !isLivePhase(latestBefore.phase)) return;
+      // The resolved repo is this round's repo; a plan "repo" also becomes the run's repo for later rounds.
+      const latestIds = Array.isArray(latestBefore.dispatchedPlanIds) ? latestBefore.dispatchedPlanIds : [];
+      if (latestIds.includes(planId)) return;
+      const current2 = place.source === "plan" ? { ...latestBefore, repo: place.repo, repoName: place.repoName } : latestBefore;
       return await this.dispatchResolved(runId, current2, plan, planId, latestIds, cx);
     } finally {
-      this.dispatching.delete(runId);
+      this.releaseGuard(this.dispatching, runId, since);
     }
   }
 
@@ -1155,7 +1279,7 @@ export default class StampedeMod extends View {
     }
   }
 
-  /** Dispatch body; `this.dispatching` already holds runId and is released here. */
+  /** Dispatch body; `this.dispatching` already holds runId and dispatchWorkers releases it. */
   async dispatchResolved(runId, current, plan, planId, dispatchedIds, cx) {
     // Isolation comes from the plan field or the run, never from the request wording.
     const isolation = resolveIsolation(current, plan);
@@ -1190,6 +1314,7 @@ export default class StampedeMod extends View {
       resolvedIsolation: isolation,
       scopeOverlaps: overlaps,
       markerIssue: null,
+      pendingMarker: null,
       title: plan.title || (round > 1 ? `Stampede Plan (Round ${round})` : "Stampede Plan"),
       history: [
         ...(current.history ?? []),
@@ -1334,7 +1459,6 @@ export default class StampedeMod extends View {
         });
       }
     } finally {
-      this.dispatching.delete(runId);
       cx.notify();
     }
   }
@@ -1968,6 +2092,12 @@ export default class StampedeMod extends View {
     const readText = lastRead?.at
       ? `last read ${ago(lastRead.at)} (${lastRead.lines ?? 0} lines${lastRead.markerStatus && lastRead.markerStatus !== "none" ? `, marker ${lastRead.markerStatus}` : ""})`
       : "not read yet";
+    const readNotes = [
+      lastRead?.at && lastRead.complete === false ? "screen only, Leader working" : null,
+      lastRead?.skipped ? `waiting: ${lastRead.skipped}` : null,
+      activeRun.pendingMarker ? "marker pending" : null,
+    ].filter(Boolean);
+    const readLine = readNotes.length ? `${readText} · ${readNotes.join(" · ")}` : readText;
     const red = t.ansi1 ?? t.blocked;
     const yellow = t.ansi3 ?? t.working;
     const issue = activeRun.markerIssue;
@@ -2000,7 +2130,7 @@ export default class StampedeMod extends View {
               .min_w(0)
               .child(div().text_size(14.5).font_semibold().text_color(t.foreground).child("Stampede Live Coordinator"))
               .child(div().text_size(11).text_color(t.muted).truncate().child(`${activeRun.repoName} · space ${spaceName} · Leader ${activeRun.leader}${leaderTerm ? ` (${leaderTerm})` : ""} · Workers: ${(activeRun.workers ?? []).join(", ")}`))
-              .child(div().text_size(10.5).text_color(t.dim).truncate().child(`Run ${activeRun.id} · ${activeRun.phase} · ${readText}`)),
+              .child(div().text_size(10.5).text_color(t.dim).truncate().child(`Run ${activeRun.id} · ${activeRun.phase} · ${readLine}`)),
           )
           .child(
             div()

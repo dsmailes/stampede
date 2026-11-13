@@ -38,7 +38,41 @@ test("truncated marker and rendering-stripped backslashes are unreadable", () =>
   assert.equal(extractPlanMarker(`${marker} {"planId":"p","tasks":[{"request":"C:Usersx"}]}`, marker).status, "ok");
   assert.equal(extractPlanMarker("nothing here", marker).status, "none");
 });
-test("reads file marker", () => assert.deepEqual(extractPlanMarker(`${marker} @.stampede/p.json`, marker), { status: "file", ref: ".stampede/p.json" }));
+test("reads file marker", () => assert.deepEqual(extractPlanMarker(`${marker} @.stampede/p.json`, marker), { status: "file", ref: ".stampede/p.json", refs: [".stampede/p.json"] }));
+
+const fileMarker = "STAMPEDE_PLAN_942bdcbe:";
+test("wrapped @path: Claude Code screen with ⏺ and two-space indent", () => {
+  const screen = `⏺ ${fileMarker} @/Users/me/.herdr/\n  stampede-plans/stampede-round-7.json\n\n> `;
+  assert.deepEqual(extractPlanMarker(screen, fileMarker), {
+    status: "file",
+    ref: "/Users/me/.herdr/",
+    refs: ["/Users/me/.herdr/stampede-plans/stampede-round-7.json", "/Users/me/.herdr/"],
+  });
+});
+test("wrapped @path: three-line wrap joins up to three continuation lines, longest first", () => {
+  const screen = `⏺ ${fileMarker} @/Users/me/\n  .herdr/stampede-\n  plans/stampede-\n  round-7.json\n  extra-token`;
+  assert.deepEqual(extractPlanMarker(screen, fileMarker).refs, [
+    "/Users/me/.herdr/stampede-plans/stampede-round-7.json",
+    "/Users/me/.herdr/stampede-plans/stampede-",
+    "/Users/me/.herdr/stampede-",
+    "/Users/me/",
+  ]);
+});
+test("wrapped @path: normal prose or a blank line on the next line is not joined", () => {
+  const prose = extractPlanMarker(`⏺ ${fileMarker} @.stampede/plan-r8.json\n  Workers will start shortly.`, fileMarker);
+  assert.deepEqual(prose, { status: "file", ref: ".stampede/plan-r8.json", refs: [".stampede/plan-r8.json"] });
+  const blank = extractPlanMarker(`⏺ ${fileMarker} @.stampede/plan-r8.json\n\n  stray-token`, fileMarker);
+  assert.deepEqual(blank.refs, [".stampede/plan-r8.json"]);
+  // Text after the ref on its own line means it was not wrapped.
+  const trailing = extractPlanMarker(`${fileMarker} @.stampede/plan-r8.json (approved)\n  more`, fileMarker);
+  assert.deepEqual(trailing.refs, [".stampede/plan-r8.json"]);
+});
+test("wrapped @path: codex-style bullet and gutters", () => {
+  const screen = `• ${fileMarker} @/home/u/.herdr/stampede-\n  plans/round-7.json\n\n› `;
+  assert.deepEqual(extractPlanMarker(screen, fileMarker).refs, ["/home/u/.herdr/stampede-plans/round-7.json", "/home/u/.herdr/stampede-"]);
+  const bordered = `│ ${fileMarker} @/home/u/.herdr/x/ │\n│ plan.json │`;
+  assert.deepEqual(extractPlanMarker(bordered, fileMarker).refs, ["/home/u/.herdr/x/plan.json", "/home/u/.herdr/x/"]);
+});
 
 test("resolvePlanFile allows repo and ~/.herdr files, rejects escapes and invalid files", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "stampede-plan-"));
@@ -75,6 +109,9 @@ test("reports overlapping scopes", () => {
 test("leader prompt describes file handoff and marker keys are stable", () => {
   const prompt = buildLeaderPrompt("claude", ["gemini"], marker, "goal");
   assert.match(prompt, /@\.stampede\/plan-<planId>\.json/);
+  const step4 = prompt.split("\n").find((l) => l.startsWith("4. "));
+  assert.match(step4, /short repo-relative path/);
+  assert.match(step4, /last line of your reply, then stop/);
   assert.match(prompt, /40 lines/);
   assert.match(prompt, /backslashes/);
   assert.match(prompt, /EXAMPLE/);
