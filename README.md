@@ -97,7 +97,7 @@ Large plans are hard to pass inline: terminal wrapping and the agent's Markdown 
 
 The `@path` may be relative (resolved against the repository) or absolute. Stampede only reads plan files whose real path is inside the repository or inside `~/.herdr/`. It rejects `..` escapes, symlinks that point elsewhere, unparseable JSON and the reserved `EXAMPLE` plan. `.stampede/` is in `.gitignore`, so plan files are not committed.
 
-An inline marker still works if it fits on one screen (under about 40 lines) and contains no backslashes. If Stampede finds a marker it cannot parse, it reports it instead of silently ignoring it.
+An inline marker still works if it fits on one screen (under about 40 lines) and contains no backslashes. If Stampede finds a marker it cannot parse, it reports it instead of silently ignoring it. If a marker is not being picked up or dispatched, see [Plan marker not picked up](#plan-marker-not-picked-up) in Troubleshooting.
 
 ### Repository (`repo` plan field)
 
@@ -143,6 +143,8 @@ For larger plans, the Leader writes `.stampede/plan-round-1.json` and emits the 
 ```text
 STAMPEDE_PLAN_7b82f1c0: @.stampede/plan-round-1.json
 ```
+
+*(If the coordinator does not pick up or dispatch your plan marker, see [Plan marker not picked up](#plan-marker-not-picked-up).)*
 
 ---
 
@@ -256,6 +258,18 @@ Harness names are case-insensitive, and `antigravity` is accepted as an alias fo
 
 - **Cause:** `git worktree add` failed for an individual task (for example, if the branch `stampede/<task-id>` already exists or the worktree path is locked).
 - **Fix:** Stampede does not fall back to an unmanaged directory or home folder. Instead, it isolates the failure to only that task, displaying the first line of the git error directly on its dashboard row, while continuing to run the other tasks in the plan. Resolve the git conflict (for example, run `git branch -D stampede/<task-id>`) and re-emit or resume the plan.
+
+### Plan marker not picked up
+
+- **Cause:** The coordinator monitors the Leader's terminal output for plan markers (`STAMPEDE_PLAN_<token>:`). A marker may not be picked up immediately if the marker path wrapped across lines in a narrow pane, if the marker scrolled off the visible screen while the Leader continued working, if the coordinator is waiting on an active worker or dispatch lock, or if dashboard polling stalled.
+- **Fix:**
+  - **Keep the marker on one line and short:** Prefer relative repository paths such as `@.stampede/plan-<planId>.json` (for example, `@.stampede/plan-round-1.json`). Long absolute paths can wrap across multiple lines in narrow panes; although Stampede automatically rejoins wrapped paths across continuation lines, keeping the path short is safer.
+  - **Print the marker as the last line of the reply:** Have the Leader emit the marker as the final line of its message and stop. While the Leader is working, Herdr only exposes its visible screen. Stampede remembers any marker it has seen and launches it, but if a marker scrolls offscreen while the Leader continues running, Stampede will pick it up only once the Leader goes idle.
+  - **Check the dashboard header labels:** The coordinator header displays real-time read and dispatch states after "last read":
+    - `"screen only, Leader working"`: Herdr is reading only the visible screen because the Leader is actively running. Stampede will dispatch pending markers or read full history once the Leader pauses.
+    - `"waiting: <reason>"` (for example, `"waiting: worker running"`, `"waiting: dispatching"`, or `"waiting: no leader terminal"`): Polling is temporarily deferred while workers are running or another operation is completing.
+    - `"marker pending"`: A valid plan marker was detected on screen and is queued for dispatch.
+  - **If nothing happens:** Verify that the header's "last read" timestamp is moving. If polling has stalled or the view appears unresponsive, press **`Cmd+Shift+S`** (`Ctrl+Shift+S` on Linux/Windows) to reopen and reload the Stampede pane.
 
 ---
 

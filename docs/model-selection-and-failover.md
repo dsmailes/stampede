@@ -71,6 +71,9 @@ The Leader tab then outputs the compact reference marker:
 STAMPEDE_PLAN_7b82f1c0: @.stampede/plan-round-1.json
 ```
 
+> [!TIP]
+> Keep the marker short and on a single line (preferring relative repository paths like `@.stampede/plan-<planId>.json`), and have the Leader print it as the final line of its reply. For troubleshooting plan markers, see [Plan marker not picked up](../README.md#plan-marker-not-picked-up) in the README.
+
 ---
 
 ## 2. Harness Flag Mapping & Model Isolation
