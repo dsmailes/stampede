@@ -72,7 +72,7 @@ STAMPEDE_PLAN_7b82f1c0: @.stampede/plan-round-1.json
 ```
 
 > [!TIP]
-> Keep the marker short and on a single line (preferring relative repository paths like `@.stampede/plan-<planId>.json`), and have the Leader print it as the final line of its reply. For troubleshooting plan markers, see [Plan marker not picked up](../README.md#plan-marker-not-picked-up) in the README.
+> Keep the marker short and on a single line (preferring relative repository paths like `@.stampede/plan-<planId>.json` or an absolute path). Relative `@path` markers are resolved against the Leader's own folder first, then the run's repository. Have the Leader print it as the final line of its reply. For troubleshooting plan markers, see [Plan marker not picked up](../README.md#plan-marker-not-picked-up) in the README.
 
 ---
 
@@ -125,6 +125,11 @@ The Stampede Herdr GPUI mod (`herdr-app/mods/stampede/main.js`, opened with `Cmd
    - When **OFF**, workers encountering usage limits enter an alert state and wait for manual user confirmation before switching.
    - When **ON**, Stampede immediately initiates same-worktree failover upon detecting an exhausted limit.
 
+3. **Show Dashboard Button ("Show dashboard"):**
+   - When the setup dialog is opened (`Cmd+Shift+S`) in a space that contains an active live run (in the `planning` or `running` phase), a **Show dashboard** button appears near the top of the dialog.
+   - Clicking **Show dashboard** focuses the existing dashboard pane if already open, or splits right of the Leader's pane to reopen the dashboard (or opens a new tab if the Leader pane was closed), and closes the setup overlay.
+   - This provides a direct way to reopen or reload a run's dashboard at any time, such as after reinstalling or upgrading the mod, or if the dashboard pane was accidentally closed. (Pressing `Cmd+Shift+S` opens the setup dialog; clicking **Show dashboard** restores the live run's dashboard.)
+
 ### Live Dashboard Monitoring
 
 1. **Model Column:**
@@ -153,6 +158,13 @@ The Stampede Herdr GPUI mod (`herdr-app/mods/stampede/main.js`, opened with `Cmd
 4. **Leader Usage-Limit Warning:**
    - If the Leader agent terminal hits a usage limit, the dashboard displays a prominent red banner: `Leader hit usage limit, resets HH:MM` and emits a notification.
    - **The Leader is never switched automatically.** Because the Leader holds the active project discussion, requirement clarifications, and task DAG context, automatic replacement could corrupt the planning state.
+
+5. **Dashboard Header Status Labels:**
+   The coordinator header displays live monitoring status after the "last read" timestamp:
+   - `"screen only, Leader working"`: Herdr is reading visible screen output while the Leader is active.
+   - `"waiting: <reason>"`: Polling is temporarily waiting on active operations (e.g. `waiting: worker running` or `waiting: dispatching`).
+   - `"marker pending"`: A valid plan marker has been identified on screen and queued for dispatch.
+   - `"marker launched (<planId>)"`: The marker matches a previously dispatched plan `<planId>`. Dispatched marker identities are tracked before file reads, preventing redundant parsing or spurious "unreadable" warnings.
 
 ---
 

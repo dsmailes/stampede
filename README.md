@@ -36,7 +36,7 @@ npm run install:herdr
 
 The installer mirrors the whole `herdr-app/mods/stampede/` folder, including its `lib/` modules. It skips `*.test.mjs` files and records the installed paths in `.stampede-install.json` inside the installed folder. On the next install, it removes only files listed in that manifest that are no longer in the source, plus any directories that leaves empty. Files Herdr writes into the folder itself (such as `gpui-kit.d.ts` and `jsconfig.json`) are never deleted.
 
-**Install / upgrade:** to upgrade, pull the latest changes, run `npm run install:herdr` again, then restart Herdr.app so it loads the new mod. If an older version left a single active run, it is migrated automatically into the per-space run list on first start.
+**Install / upgrade:** to upgrade, pull the latest changes, run `npm run install:herdr` again, then restart Herdr.app so it loads the new mod. If an older version left a single active run, it is migrated automatically into the per-space run list on first start. If you have an active run in a space, press **`Cmd+Shift+S`** and click **Show dashboard** in the setup dialog to reopen or reload its coordinator dashboard.
 
 *(If you also use the legacy `herdr` terminal multiplexer, run `herdr plugin link "$(pwd)"`.)*
 
@@ -48,6 +48,7 @@ Inside Herdr.app, press **`Cmd+Shift+S`** (or open the command palette with **`C
 3. **Repository and Leader folder status:** Under the repo line, the setup view shows the folder the Leader will open in. When that folder is not a git repository (such as when launching from your home folder `~`), a yellow warning line alerts:
    > `<folder> is not a git repository. Workers will not start until the plan sets "repo".`
    Starting is still allowed (you can plan anywhere), but Stampede automatically appends an instruction to the Leader prompt: `Your folder <folder> is not a git repository: put "repo": "<absolute repo path>" in every plan.` This ensures the Leader includes `"repo"` in every plan so workers know where to launch.
+4. **Reopening a live dashboard ("Show dashboard"):** When the current space already has an active run (in the `planning` or `running` phase), a **Show dashboard** button appears near the top of the setup dialog. Clicking it focuses the existing dashboard pane if already open, or splits the space right of the Leader's pane to reopen the dashboard (or opens a new tab if the Leader pane was closed). Use this whenever you need to reopen or reload a run's dashboard, such as after reinstalling or upgrading the mod, or if the dashboard pane was closed. (Do not rely on `Cmd+Shift+S` alone to restore the dashboard, as `Cmd+Shift+S` opens the setup dialog.)
 
 ### 3. Plan with the Leader & Watch the Stampede Run
 
@@ -84,6 +85,7 @@ Stampede tracks one run per Herdr space, so you can run separate stampedes in se
 
 - Each space has at most one active run (planning or running).
 - If you start Stampede in a space that already has a live run, it asks before replacing it.
+- To reopen or reload the dashboard for an existing run in the current space without replacing it, press **`Cmd+Shift+S`** and click **Show dashboard** in the setup dialog.
 - Starting, replacing or ending a run only affects its own space. Runs in other spaces are never touched.
 
 ---
@@ -92,10 +94,13 @@ Stampede tracks one run per Herdr space, so you can run separate stampedes in se
 
 Large plans are hard to pass inline: terminal wrapping and the agent's Markdown rendering can break the JSON (for example, by stripping backslashes). The Leader is asked to write the approved plan to a file and emit a short marker that points to it:
 
-1. Write the plan JSON to `.stampede/plan-<planId>.json` in the repository.
+1. Write the plan JSON to `.stampede/plan-<planId>.json` in the repository (or an absolute path).
 2. Emit `STAMPEDE_PLAN_<token>: @.stampede/plan-<planId>.json`.
 
-The `@path` may be relative (resolved against the repository) or absolute. Stampede only reads plan files whose real path is inside the repository or inside `~/.herdr/`. It rejects `..` escapes, symlinks that point elsewhere, unparseable JSON and the reserved `EXAMPLE` plan. `.stampede/` is in `.gitignore`, so plan files are not committed.
+The `@path` may be relative or absolute:
+- **Resolution order:** Relative `@path` markers are resolved against the **Leader's own folder** (the Leader terminal's working directory) first, and then against the **run's repository** (`run.repo`).
+- **Recommended marker path:** We recommend writing plans to `@.stampede/plan-<planId>.json` inside the repository or using an absolute path. The `.stampede/` directory is in `.gitignore`, so plan files remain untracked.
+- **Safety checks:** Stampede only reads plan files whose real path resolves inside the Leader's folder, inside the repository, or inside `~/.herdr/`. When the Leader runs in `~`, relative paths are only allowed if they resolve inside `~/.herdr/` (never arbitrary files under `~`). It rejects `..` escapes, symlinks that point outside allowed locations, unparseable JSON, and the reserved `EXAMPLE` plan.
 
 An inline marker still works if it fits on one screen (under about 40 lines) and contains no backslashes. If Stampede finds a marker it cannot parse, it reports it instead of silently ignoring it. If a marker is not being picked up or dispatched, see [Plan marker not picked up](#plan-marker-not-picked-up) in Troubleshooting.
 
@@ -263,13 +268,19 @@ Harness names are case-insensitive, and `antigravity` is accepted as an alias fo
 
 - **Cause:** The coordinator monitors the Leader's terminal output for plan markers (`STAMPEDE_PLAN_<token>:`). A marker may not be picked up immediately if the marker path wrapped across lines in a narrow pane, if the marker scrolled off the visible screen while the Leader continued working, if the coordinator is waiting on an active worker or dispatch lock, or if dashboard polling stalled.
 - **Fix:**
-  - **Keep the marker on one line and short:** Prefer relative repository paths such as `@.stampede/plan-<planId>.json` (for example, `@.stampede/plan-round-1.json`). Long absolute paths can wrap across multiple lines in narrow panes; although Stampede automatically rejoins wrapped paths across continuation lines, keeping the path short is safer.
+  - **Keep the marker on one line and short:** Prefer relative repository paths such as `@.stampede/plan-<planId>.json` (for example, `@.stampede/plan-round-1.json`) or an absolute path. Relative `@path` markers are resolved against the Leader's own folder first, then the run's repository. Long paths can wrap across multiple lines in narrow panes; although Stampede automatically rejoins wrapped paths across continuation lines, keeping the path short is safer.
   - **Print the marker as the last line of the reply:** Have the Leader emit the marker as the final line of its message and stop. While the Leader is working, Herdr only exposes its visible screen. A marker that Stampede sees on any read is remembered ("marker pending") and launches even after it scrolls off; only a marker that scrolled off before any read was taken is picked up when the Leader goes idle.
   - **Check the dashboard header labels:** The coordinator header displays real-time read and dispatch states after "last read":
     - `"screen only, Leader working"`: Herdr is reading only the visible screen because the Leader is actively running. Stampede will dispatch pending markers or read full history once the Leader pauses.
     - `"waiting: <reason>"` (for example, `"waiting: worker running"`, `"waiting: dispatching"`, or `"waiting: no leader terminal"`): Polling is temporarily deferred while workers are running or another operation is completing.
     - `"marker pending"`: A valid plan marker was detected on screen and is queued for dispatch.
-  - **If nothing happens:** Verify that the header's "last read" timestamp is moving. If polling has stalled or the view appears unresponsive, press **`Cmd+Shift+S`** to reopen and reload the Stampede pane.
+    - `"marker launched (<planId>)"`: The detected marker has already been dispatched for plan `<planId>`. Stampede tracks dispatched marker identities in the run state, recognizing already-launched markers immediately without re-reading or re-parsing the plan file and avoiding unreadable-file warnings.
+  - **If nothing happens:** Verify that the header's "last read" timestamp is moving. If polling has stalled or the dashboard pane was closed, press **`Cmd+Shift+S`** in the space and click **Show dashboard** in the setup dialog to reopen or focus and reload the live dashboard pane (pressing `Cmd+Shift+S` alone opens the setup dialog; clicking **Show dashboard** restores the live run's dashboard).
+
+### "Plan marker found but unreadable" appearing and disappearing after setting "repo"
+
+- **Cause:** In earlier versions, if the Leader ran outside the target git repository (such as in a parent directory or home folder) and emitted a relative marker like `@.herdr/plan.json`, dispatching the plan with `"repo"` switched the run's repository to the target repository. On subsequent polling reads while the Leader was idle, Stampede re-resolved the relative marker path against the new repository rather than the Leader's folder, causing the file to appear missing or unreadable and the banner to flicker on and off.
+- **Fix:** Fixed. Stampede identifies dispatched markers before attempting any file read (displaying `"marker launched (<planId>)"` in the header) and resolves relative `@path` markers against the Leader's own folder first before checking `run.repo`. If you ever see an unreadable marker banner, have the Leader print a new marker with an absolute path (or write to `@.stampede/plan-<planId>.json` inside the repository).
 
 ---
 
