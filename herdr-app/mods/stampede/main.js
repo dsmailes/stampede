@@ -49,6 +49,7 @@ import {
   recordRead,
   adoptLeaderRun,
 } from "./lib/runs.js";
+import { resolveLeaderFolder, focusedCwdIn, repoForFolder } from "./lib/leader-folder.js";
 
 const SETUP_KEY = "stampede.setup";
 /** All run state goes through lib/runs.js with this adapter (stampede.runs / stampede.active). */
@@ -295,6 +296,8 @@ export default class StampedeMod extends View {
 
     cx.timer.every(2500, (cx) => {
       this.pollRuns(cx);
+      // No focus-change event exists in the herdr API; re-detect the repo when focus moves.
+      this.refreshRepoIfMoved(cx);
     });
   }
 
@@ -313,10 +316,51 @@ export default class StampedeMod extends View {
     return space ? runForSpace(store, space.id) : null;
   }
 
+  /**
+   * The folder a Leader for `space` opens in: the focused pane's cwd (when it is in that space;
+   * else the last one seen there, so focusing a mod pane does not lose it), then the space's
+   * folder, then home.
+   */
+  leaderFolderFor(space) {
+    const f = typeof focused === "function" ? focused() : null;
+    let focusedCwd = focusedCwdIn(f, space?.id ?? null);
+    if (focusedCwd) this.lastFocus = { space: space?.id ?? null, cwd: focusedCwd };
+    else if (this.lastFocus && this.lastFocus.space === (space?.id ?? null)) focusedCwd = this.lastFocus.cwd;
+    return resolveLeaderFolder({ focusedCwd, spaceFolder: placeOfSpace(space), home: home() });
+  }
+
+  /** Detects the repo the Leader would open in for `space` now; never trusts this.repo. */
+  async resolveLeaderPlace(space) {
+    const machine = space?.machine ?? null;
+    const folder = this.leaderFolderFor(space);
+    const detected = folder ? await detectRepo(folder, machine).catch(() => null) : null;
+    return { space, machine, folder, detected, ...repoForFolder(detected, folder) };
+  }
+
+  /** Re-detects this.repo (shown in the setup view) for the current space and focus. */
+  async refreshRepo(cx) {
+    const space = this.currentSpace();
+    const folder = this.leaderFolderFor(space);
+    const key = `${space?.id ?? ""}\u0000${folder ?? ""}`;
+    this.repoKey = key;
+    const place = await this.resolveLeaderPlace(space);
+    // A newer refresh may have started while this one awaited git.
+    if (this.repoKey !== key) return;
+    this.repo = place.detected;
+    cx.notify();
+  }
+
+  /** Cheap per-tick check: only runs git when the focused space/folder changed. */
+  refreshRepoIfMoved(cx) {
+    if (props()?.mode === "dashboard") return;
+    const space = this.currentSpace();
+    const key = `${space?.id ?? ""}\u0000${this.leaderFolderFor(space) ?? ""}`;
+    if (key === this.repoKey) return;
+    this.refreshRepo(cx).catch((e) => warn("repo refresh failed:", String(e)));
+  }
+
   async refreshContext(cx) {
-    const activeSpace = spaces().find((s) => s.active) ?? spaces()[0];
-    const machine = activeSpace?.machine ?? null;
-    const folder = placeOfSpace(activeSpace);
+    const machine = this.currentSpace()?.machine ?? null;
     try {
       const list = await knownAgents({ on: machine });
       this.agents = list;
@@ -333,9 +377,7 @@ export default class StampedeMod extends View {
       this.error = `Could not inspect agents: ${String(e)}`;
     }
     this.loadingAgents = false;
-    if (folder) {
-      this.repo = await detectRepo(folder, machine).catch(() => null);
-    }
+    await this.refreshRepo(cx).catch((e) => warn("repo refresh failed:", String(e)));
     cx.notify();
   }
 
@@ -426,47 +468,83 @@ export default class StampedeMod extends View {
   startStampede(cx, { replace = false, pending = null } = {}) {
     if (this.busy) return;
     this.error = "";
-    let p = pending;
-    if (!p) {
-      const activeSpace = spaces().find((s) => s.active) ?? spaces()[0];
-      const leaderAgent = this.agents.find((a) => a.key === this.leader) ?? {
-        key: this.leader,
-        name: this.leader,
-        run: [this.leader],
-      };
-      const token = newToken();
-      const marker = `STAMPEDE_PLAN_${token}:`;
-      const folder = this.repo?.main || placeOfSpace(activeSpace) || home();
-      p = {
-        kind: "start",
-        leaderAgent,
-        folder,
-        prompt: buildLeaderPrompt(this.leader, this.workers, marker, this.goalText),
-        run: {
-          id: token,
-          marker,
-          repo: this.repo?.main ?? folder,
-          repoName: this.repo?.name ?? folder.split("/").pop() ?? "repo",
-          spaceId: activeSpace?.id ?? null,
-          machine: activeSpace?.machine ?? null,
-          leader: this.leader,
-          workers: [...this.workers],
-          isolation: this.isolation,
-          phase: "planning",
-          leaderTabName: `Leader (${leaderAgent.name})`,
-          leaderTerminal: null,
-          leaderTabId: null,
-          dispatched: false,
-          dispatchedPlanIds: [],
-          notifiedMarkerKeys: [],
-          lastPlanSignature: null,
-          round: 0,
-          tasks: [],
-          history: [],
-          startedAt: Date.now(),
-        },
-      };
+    if (pending) {
+      this.launchStampede(cx, pending, replace);
+      return;
     }
+    // Resolve the Leader's folder and repo fresh (git runs async), then launch.
+    this.busy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let p = null;
+      try {
+        p = await this.buildStartPending();
+      } catch (e) {
+        this.error = `Could not start stampede: ${String(e)}`;
+      } finally {
+        this.busy = false;
+      }
+      if (!p) {
+        cx.notify();
+        return;
+      }
+      try {
+        this.launchStampede(cx, p, replace);
+      } catch (e) {
+        this.error = `Could not start stampede: ${String(e)}`;
+        cx.notify();
+      }
+    });
+  }
+
+  /** A "start" pending record for the current space, with its folder and repo detected now. */
+  async buildStartPending() {
+    const place = await this.resolveLeaderPlace(this.currentSpace());
+    const activeSpace = place.space;
+    const leaderAgent = this.agents.find((a) => a.key === this.leader) ?? {
+      key: this.leader,
+      name: this.leader,
+      run: [this.leader],
+    };
+    const token = newToken();
+    const marker = `STAMPEDE_PLAN_${token}:`;
+    // Open in the repo root when the folder is in a git repo, else the folder itself.
+    const folder = place.main;
+    if (!folder) throw new Error("no folder to open the Leader in");
+    this.repo = place.detected;
+    return {
+      kind: "start",
+      leaderAgent,
+      folder,
+      prompt: buildLeaderPrompt(this.leader, this.workers, marker, this.goalText),
+      run: {
+        id: token,
+        marker,
+        repo: place.main,
+        repoName: place.name,
+        spaceId: activeSpace?.id ?? null,
+        machine: place.machine,
+        leader: this.leader,
+        workers: [...this.workers],
+        isolation: this.isolation,
+        phase: "planning",
+        leaderTabName: `Leader (${leaderAgent.name})`,
+        leaderTerminal: null,
+        leaderTabId: null,
+        dispatched: false,
+        dispatchedPlanIds: [],
+        notifiedMarkerKeys: [],
+        lastPlanSignature: null,
+        round: 0,
+        tasks: [],
+        history: [],
+        startedAt: Date.now(),
+      },
+    };
+  }
+
+  /** Claims the space and opens the Leader tab for a "start" pending record. */
+  launchStampede(cx, p, replace) {
     if (!this.claimSpace(p, replace, cx)) return;
     const newRun = p.run;
 
@@ -511,45 +589,84 @@ export default class StampedeMod extends View {
   adoptCurrentPane(cx, { replace = false, pending = null } = {}) {
     if (this.busy) return;
     this.error = "";
-    let p = pending;
-    if (!p) {
-      const f = typeof focused === "function" ? focused() : null;
-      const terminal = f?.terminal ?? null;
-      const agent = terminal ? (typeof agents === "function" ? agents() : []).find((a) => a.address === terminal) : null;
-      if (!terminal || !agent) {
-        this.error = terminal
-          ? `The focused pane (${terminal}) is not an agent terminal. Focus a running agent, then try again.`
-          : "No focused terminal pane. Focus the agent pane you want as Leader, then try again.";
+    if (pending) {
+      this.launchAdopt(cx, pending, replace);
+      return;
+    }
+    const f = typeof focused === "function" ? focused() : null;
+    const terminal = f?.terminal ?? null;
+    const agent = terminal ? (typeof agents === "function" ? agents() : []).find((a) => a.address === terminal) : null;
+    if (!terminal || !agent) {
+      this.error = terminal
+        ? `The focused pane (${terminal}) is not an agent terminal. Focus a running agent, then try again.`
+        : "No focused terminal pane. Focus the agent pane you want as Leader, then try again.";
+      cx.notify();
+      return;
+    }
+    // Detect the adopted pane's repo fresh (git runs async), then adopt.
+    this.busy = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let p = null;
+      try {
+        p = await this.buildAdoptPending(f, terminal, agent);
+      } catch (e) {
+        this.error = `Could not adopt ${terminal} as Leader: ${String(e)}`;
+      } finally {
+        this.busy = false;
+      }
+      if (!p) {
         cx.notify();
         return;
       }
-      const space = spaces().find((s) => s.id === (f.space ?? agent.space)) ?? this.currentSpace();
-      const folder = this.repo?.main || f.cwd || placeOfSpace(space) || home();
-      const leaderKey = agent.program?.key && agent.program.key !== "agent" ? agent.program.key : this.leader;
-      const adopted = adoptLeaderRun({
-        terminal,
-        spaceId: space?.id ?? agent.space ?? null,
-        repo: this.repo?.main ?? folder,
-        repoName: this.repo?.name ?? folder.split("/").pop() ?? "repo",
-        leaderKey,
-        workers: [...this.workers],
-        isolation: this.isolation,
-        token: newToken(),
-      });
-      p = {
-        kind: "adopt",
-        terminal,
-        agentName: agent.program?.name ?? leaderKey,
-        run: {
-          ...adopted,
-          machine: space?.machine ?? null,
-          leaderTabName: agent.tab_name ?? null,
-          leaderTabId: agent.tab ?? null,
-          notifiedMarkerKeys: [],
-        },
-      };
-      p.prompt = buildLeaderPrompt(leaderKey, p.run.workers, p.run.marker, this.goalText);
-    }
+      try {
+        this.launchAdopt(cx, p, replace);
+      } catch (e) {
+        this.error = `Could not adopt ${terminal} as Leader: ${String(e)}`;
+        cx.notify();
+      }
+    });
+  }
+
+  /** An "adopt" pending record for focused agent terminal `terminal`, its repo detected from its cwd. */
+  async buildAdoptPending(f, terminal, agent) {
+    const space = spaces().find((s) => s.id === (f.space ?? agent.space)) ?? this.currentSpace();
+    const machine = space?.machine ?? null;
+    // The adopted pane's own cwd decides the repo; a cached this.repo may be another space's.
+    const folder = resolveLeaderFolder({ focusedCwd: f.cwd, spaceFolder: placeOfSpace(space), home: home() });
+    if (!folder) throw new Error("no folder for the adopted Leader");
+    const detected = await detectRepo(folder, machine).catch(() => null);
+    const place = repoForFolder(detected, folder);
+    this.repo = detected;
+    const leaderKey = agent.program?.key && agent.program.key !== "agent" ? agent.program.key : this.leader;
+    const adopted = adoptLeaderRun({
+      terminal,
+      spaceId: space?.id ?? agent.space ?? null,
+      repo: place.main,
+      repoName: place.name,
+      leaderKey,
+      workers: [...this.workers],
+      isolation: this.isolation,
+      token: newToken(),
+    });
+    const p = {
+      kind: "adopt",
+      terminal,
+      agentName: agent.program?.name ?? leaderKey,
+      run: {
+        ...adopted,
+        machine,
+        leaderTabName: agent.tab_name ?? null,
+        leaderTabId: agent.tab ?? null,
+        notifiedMarkerKeys: [],
+      },
+    };
+    p.prompt = buildLeaderPrompt(leaderKey, p.run.workers, p.run.marker, this.goalText);
+    return p;
+  }
+
+  /** Claims the space and sends the Leader prompt for an "adopt" pending record. */
+  launchAdopt(cx, p, replace) {
     if (!this.claimSpace(p, replace, cx)) return;
 
     const terminal = p.terminal;
