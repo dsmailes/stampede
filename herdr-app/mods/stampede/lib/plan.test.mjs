@@ -320,3 +320,36 @@ test("validatePlan rejects invalid model names and codex effort", () => {
   assert.match(resBadEffort.error, /tasks\[0\]\.effort/);
   assert.match(resBadEffort.error, /one of low, medium, high/);
 });
+
+test("validatePlan accepts and normalizes an optional plan repo", async () => {
+  const { validatePlan: vp, normalizePlanRepo } = await import("./plan.js");
+  const base = { approvedByUser: true, tasks: [{ id: "a", request: "do it", write_scope: ["src/**"] }] };
+  const none = vp(base);
+  assert.equal(none.ok, true);
+  assert.equal("repo" in none.plan, false);
+  const ok = vp({ ...base, repo: "/Users/me/proj//" });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.plan.repo, "/Users/me/proj");
+  assert.deepEqual(normalizePlanRepo("/"), { ok: true, repo: "/" });
+  assert.deepEqual(normalizePlanRepo(null), { ok: true, repo: undefined });
+});
+
+test("validatePlan rejects invalid plan repo values", () => {
+  const base = { approvedByUser: true, tasks: [{ id: "a", request: "do it", write_scope: ["src/**"] }] };
+  const bad = (repo) => validatePlan({ ...base, repo });
+  assert.match(bad("relative/path").error, /must be an absolute path/);
+  assert.match(bad("~/proj").error, /must be an absolute path/);
+  assert.match(bad("/Users/me/../other").error, /must not contain "\.\." segments/);
+  assert.match(bad("/Users/me/proj/..").error, /must not contain "\.\." segments/);
+  assert.match(bad("   ").error, /must not be empty or whitespace/);
+  assert.match(bad("").error, /must not be empty or whitespace/);
+  assert.match(bad(`/${"a".repeat(1024)}`).error, /at most 1024 characters/);
+  assert.match(bad(42).error, /must be a string/);
+  assert.equal(bad(`/${"a".repeat(1023)}`).ok, true);
+  assert.equal(bad("/Users/me/..proj").ok, true);
+});
+
+test("Leader prompt mentions the plan repo field", () => {
+  const prompt = buildLeaderPrompt("claude", ["codex"], marker, "");
+  assert.match(prompt, /"repo" \(absolute path of the git repository the workers should work in\); it is required when your folder is not a git repository/);
+});

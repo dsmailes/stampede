@@ -39,7 +39,9 @@ import {
   normalizeTask,
   normalizeHarnessKind,
   isValidModelName,
+  normalizePlanRepo,
 } from "./lib/plan.js";
+import { resolveWorkerRepo, isHomeFolder } from "./lib/worker-folder.js";
 import {
   migrateLegacy,
   getRun,
@@ -79,6 +81,16 @@ function cleanPlanRef(ref) {
   const r = String(ref ?? "").replace(/^[`'"]+/, "").replace(/[`'".,;:)\]]+$/, "");
   if (!r || /[<>]/.test(r)) return null;
   return r;
+}
+
+/** Step 7: told to a Leader whose folder is not a git repo, so its plans set "repo". */
+function notRepoSentence(folder) {
+  return `Your folder ${folder} is not a git repository: put "repo": "<absolute repo path>" in every plan.`;
+}
+
+/** First non-empty line of a git error, trimmed. */
+function firstLine(text) {
+  return String(text ?? "").split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
 }
 
 function newToken() {
@@ -325,6 +337,8 @@ export default class StampedeMod extends View {
     this.agents = [];
     this.loadingAgents = true;
     this.repo = null;
+    /** The folder the Leader will open in (setup view); may not be a git repo. */
+    this.leaderFolder = null;
     this.error = "";
     this.statusMsg = "";
     this.busy = false;
@@ -429,6 +443,7 @@ export default class StampedeMod extends View {
     // A newer refresh may have started while this one awaited git.
     if (this.repoKey !== key) return;
     this.repo = place.detected;
+    this.leaderFolder = place.main ?? place.folder ?? null;
     cx.notify();
   }
 
@@ -622,11 +637,14 @@ export default class StampedeMod extends View {
     const folder = place.main;
     if (!folder) throw new Error("no folder to open the Leader in");
     this.repo = place.detected;
+    this.leaderFolder = folder;
     return {
       kind: "start",
       leaderAgent,
       folder,
-      prompt: buildLeaderPrompt(this.leader, this.workers, marker, this.goalText),
+      prompt: place.detected
+        ? buildLeaderPrompt(this.leader, this.workers, marker, this.goalText)
+        : `${buildLeaderPrompt(this.leader, this.workers, marker, this.goalText)}\n\n${notRepoSentence(folder)}`,
       run: {
         id: token,
         marker,
@@ -748,6 +766,7 @@ export default class StampedeMod extends View {
     const detected = await detectRepo(folder, machine).catch(() => null);
     const place = repoForFolder(detected, folder);
     this.repo = detected;
+    this.leaderFolder = place.main;
     const leaderKey = agent.program?.key && agent.program.key !== "agent" ? agent.program.key : this.leader;
     const adopted = adoptLeaderRun({
       terminal,
@@ -772,6 +791,7 @@ export default class StampedeMod extends View {
       },
     };
     p.prompt = buildLeaderPrompt(leaderKey, p.run.workers, p.run.marker, this.goalText);
+    if (!detected) p.prompt += `\n\n${notRepoSentence(folder)}`;
     return p;
   }
 
@@ -903,14 +923,16 @@ export default class StampedeMod extends View {
         const fresh = getRun(store, runId);
         if (!fresh || !isLivePhase(fresh.phase)) return;
         const next = recordRead(fresh, { at: Date.now(), lines: lineCount, markerStatus: outcome.status });
-        next.markerIssue = outcome.issue ?? null;
+        // A worker-repo refusal (set by dispatchWorkers) stays while the Leader still shows that plan.
+        const repoIssue = fresh.markerIssue?.kind === "repo" && outcome.plan && fresh.markerIssue.planId === outcome.planId ? fresh.markerIssue : null;
+        next.markerIssue = outcome.issue ?? repoIssue;
         const issue = outcome.issue;
         if (issue?.notify) {
           const notified = Array.isArray(next.notifiedMarkerKeys) ? next.notifiedMarkerKeys : [];
           if (!notified.includes(issue.key)) {
             next.notifiedMarkerKeys = [...notified, issue.key].slice(-50);
             notify({
-              title: "Stampede plan marker unreadable",
+              title: issue.title ?? "Stampede plan marker unreadable",
               body: `${next.repoName}: ${issue.message} ${issue.detail ?? ""}`.trim(),
               level: "error",
             });
@@ -977,6 +999,18 @@ export default class StampedeMod extends View {
     }
     const planId = canonicalPlanId(plan);
     if (isReservedExample(plan, planId)) return { status: found.status };
+    const repoCheck = normalizePlanRepo(plan.repo);
+    if (!repoCheck.ok) {
+      return {
+        status: found.status,
+        issue: { title: "Stampede plan not dispatched", message: `Plan found but not dispatched: ${repoCheck.error}`, detail: source, key: markerKey(`${planId}:repo:${repoCheck.error}`), notify: true },
+      };
+    }
+    if (repoCheck.repo) plan = { ...plan, repo: repoCheck.repo };
+    else if ("repo" in plan) {
+      const { repo: _r, ...rest } = plan;
+      plan = rest;
+    }
     const dispatchedIds = Array.isArray(r.dispatchedPlanIds) ? r.dispatchedPlanIds : [];
     if (dispatchedIds.includes(planId)) return { status: found.status };
     return { status: found.status, plan, planId };
@@ -1040,7 +1074,89 @@ export default class StampedeMod extends View {
     if (this.hasRunningWorkers(current)) return;
 
     this.dispatching.add(runId);
+    let place;
+    try {
+      place = await this.resolveDispatchRepo(current, plan, planId, cx);
+    } catch (e) {
+      place = { ok: false, reason: `could not check the worker repository: ${String(e?.message ?? e)}` };
+      this.refuseDispatch(runId, planId, place.reason);
+    }
+    if (!place.ok) {
+      this.dispatching.delete(runId);
+      cx.notify();
+      return;
+    }
+    // Re-read after the git checks; the record may have moved on.
+    const latestBefore = getRun(store, runId);
+    if (!latestBefore || !isLivePhase(latestBefore.phase)) {
+      this.dispatching.delete(runId);
+      return;
+    }
+    // The resolved repo is this round's repo; a plan "repo" also becomes the run's repo for later rounds.
+    const latestIds = Array.isArray(latestBefore.dispatchedPlanIds) ? latestBefore.dispatchedPlanIds : [];
+    if (latestIds.includes(planId)) {
+      this.dispatching.delete(runId);
+      return;
+    }
+    const current2 = place.source === "plan" ? { ...latestBefore, repo: place.repo, repoName: place.repoName } : latestBefore;
+    try {
+      return await this.dispatchResolved(runId, current2, plan, planId, latestIds, cx);
+    } finally {
+      this.dispatching.delete(runId);
+    }
+  }
 
+  /**
+   * Checks where this round's workers may launch (run.repo and plan.repo, on the run's machine).
+   * Refusal: records the reason as the run's marker issue, notifies once per (run, planId, reason),
+   * and leaves the plan undispatched so the Leader can re-emit it with "repo".
+   */
+  async resolveDispatchRepo(r, plan, planId, cx) {
+    const on = r.machine ?? null;
+    const userHome = await this.homeOn(on);
+    const runDetected = r.repo ? await detectRepo(r.repo, on).catch(() => null) : null;
+    const planDetected = plan.repo ? await detectRepo(plan.repo, on).catch(() => null) : null;
+    const res = resolveWorkerRepo({
+      runRepo: r.repo,
+      runRepoIsGit: Boolean(runDetected),
+      planRepo: plan.repo,
+      planRepoDetected: planDetected,
+      userHome,
+    });
+    if (!res.ok) this.refuseDispatch(r.id, planId, res.reason);
+    return res;
+  }
+
+  refuseDispatch(runId, planId, reason) {
+    const key = markerKey(`repo:${planId}:${reason}`);
+    const fresh = getRun(store, runId);
+    if (!fresh) return;
+    const notified = Array.isArray(fresh.notifiedMarkerKeys) ? fresh.notifiedMarkerKeys : [];
+    const first = !notified.includes(key);
+    putRun(store, {
+      ...fresh,
+      markerIssue: {
+        kind: "repo",
+        planId,
+        message: `Workers not started: ${reason}.`,
+        detail: "Re-emit the plan with \"repo\" set to the absolute path of the git repository.",
+        key,
+        notify: true,
+      },
+      ...(first ? { notifiedMarkerKeys: [...notified, key].slice(-50) } : {}),
+    });
+    warn(`run ${runId} plan ${planId}: not dispatched: ${reason}`);
+    if (first) {
+      notify({
+        title: "Stampede workers not started",
+        body: `${fresh.repoName}: ${reason}.`,
+        level: "error",
+      });
+    }
+  }
+
+  /** Dispatch body; `this.dispatching` already holds runId and is released here. */
+  async dispatchResolved(runId, current, plan, planId, dispatchedIds, cx) {
     // Isolation comes from the plan field or the run, never from the request wording.
     const isolation = resolveIsolation(current, plan);
     const wantsSameCheckout = isolation === "tabs";
@@ -1133,6 +1249,7 @@ export default class StampedeMod extends View {
       const userHome = home();
       const baseRes = await gitExec(updated.repo, ["rev-parse", "--abbrev-ref", "HEAD"], updated.machine);
       const baseBranch = baseRes.ok && baseRes.out ? baseRes.out : "HEAD";
+      const launchFailures = [];
 
       for (const task of updated.tasks) {
         const agentObj = this.agentFor(task.preferred_harness);
@@ -1159,6 +1276,21 @@ export default class StampedeMod extends View {
             : ["worktree", "add", "-b", task.branch, wtPath, baseBranch];
           const added = await gitExec(updated.repo, addArgs, updated.machine);
           task.worktree = wtPath;
+          let usable = added.ok;
+          if (!added.ok) {
+            // A worktree left by an earlier run on this branch is still fine to reuse; anything else blocks the task.
+            const head = await gitExec(wtPath, ["rev-parse", "--abbrev-ref", "HEAD"], updated.machine).catch(() => ({ ok: false }));
+            usable = head.ok && head.out === task.branch;
+          }
+          if (!usable) {
+            const reason = firstLine(added.err) || "git worktree add failed";
+            task.launchError = `git worktree add failed: ${reason}`;
+            task.tabId = null;
+            task.terminal = null;
+            task.spaceId = null;
+            launchFailures.push(`${task.id}: ${reason}`);
+            continue;
+          }
           if (added.ok) {
             await this.linkNodeModules(updated.repo, wtPath, updated.machine);
           }
@@ -1179,13 +1311,21 @@ export default class StampedeMod extends View {
       const latest = getRun(store, runId) ?? updated;
       putRun(store, { ...latest, tasks: updated.tasks });
 
+      const launched = updated.tasks.length - launchFailures.length;
       notify({
-        title: round > 1 ? `Stampede Dispatched (Round ${round}: ${updated.tasks.length} workers)` : `Stampede Dispatched (${updated.tasks.length} workers)`,
+        title: round > 1 ? `Stampede Dispatched (Round ${round}: ${launched} workers)` : `Stampede Dispatched (${launched} workers)`,
         body: wantsSameCheckout
-          ? `Launched ${updated.tasks.length} parallel worker tabs in ${updated.repoName}.`
-          : `Launched ${updated.tasks.length} isolated worktree spaces in parallel.`,
+          ? `Launched ${launched} parallel worker tabs in ${updated.repoName}.`
+          : `Launched ${launched} isolated worktree spaces in parallel in ${updated.repoName}.`,
         level: "success",
       });
+      if (launchFailures.length) {
+        notify({
+          title: `Stampede blocked ${launchFailures.length} task${launchFailures.length === 1 ? "" : "s"}`,
+          body: `git worktree add failed, so no worker was opened for: ${launchFailures.join("; ")}`,
+          level: "error",
+        });
+      }
       if (rerouted.length) {
         notify({
           title: "Stampede rerouted tasks away from exhausted harnesses",
@@ -1505,11 +1645,38 @@ export default class StampedeMod extends View {
 
   /** The harness a limited task would switch to, or a reason it cannot: { target } | { reason }. */
   failoverTarget(r, task, now = Date.now()) {
+    const folderIssue = this.failoverFolderIssue(r, task);
+    if (folderIssue) return { reason: `no fallback available: ${folderIssue}` };
     if ((task.switchedFrom ?? []).length >= MAX_FAILOVER_SWITCHES_PER_TASK) {
       return { reason: `switch limit reached (${MAX_FAILOVER_SWITCHES_PER_TASK}/${MAX_FAILOVER_SWITCHES_PER_TASK})` };
     }
     const target = pickFallback(task.preferred_harness, task.fallback ?? [], r.workers ?? [], createLimitBook(r.limits), now);
     return target ? { target } : { reason: "no fallback available" };
+  }
+
+  /** The folder a replacement worker opens in: the task's worktree, or run.repo for same-checkout runs. */
+  failoverFolder(r, task) {
+    return r.sameCheckout ? r.repo : (task.worktree ?? null);
+  }
+
+  /** Sync part of the worker-folder rule for a replacement; null when the folder may be used. */
+  failoverFolderIssue(r, task) {
+    if (task.launchError) return task.launchError;
+    const folder = this.failoverFolder(r, task);
+    if (!folder) return "the task has no worktree";
+    const userHome = (r.machine && this.remoteHomes[r.machine]) || home();
+    if (isHomeFolder(folder, userHome)) return `refusing to launch workers in the home folder ${folder}`;
+    return null;
+  }
+
+  /** Async part: the folder must exist and be inside a git repo on the run's machine. */
+  async failoverFolderCheck(r, task) {
+    const folder = this.failoverFolder(r, task);
+    const detected = await detectRepo(folder, r.machine ?? null).catch(() => null);
+    if (!detected) return `${folder} does not exist or is not a git repository`;
+    const userHome = await this.homeOn(r.machine ?? null).catch(() => null);
+    if (userHome && isHomeFolder(detected.top, userHome)) return `refusing to launch workers in the home folder ${detected.top}`;
+    return null;
   }
 
   /**
@@ -1535,6 +1702,12 @@ export default class StampedeMod extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
+        // Check the folder before stopping the limited agent, so a refused switch leaves it as is.
+        const folderIssue = await this.failoverFolderCheck(r, task);
+        if (folderIssue) {
+          this.updateTask(runId, taskId, (x) => ({ ...x, failoverIssue: `no fallback available: ${folderIssue}` }));
+          return;
+        }
         if (live?.terminal) {
           try {
             await hc(["keys", live.terminal, "ctrl+c"]);
@@ -1562,7 +1735,7 @@ export default class StampedeMod extends View {
         const res = run("tab.new", {
           name: tabName,
           space: task.spaceId ?? live?.spaceId ?? r.spaceId ?? undefined,
-          folder: (!sameCheckout && task.worktree) || r.repo,
+          folder: this.failoverFolder(r, task),
           argv: argvForTask(this.agentFor(target), launchTask),
           task: prompt,
         });
@@ -1929,7 +2102,8 @@ export default class StampedeMod extends View {
                   .children(
                     (activeRun.tasks ?? []).map((task) => {
                       const live = this.findWorkerLiveStatus(activeRun, task);
-                      const st = live?.status ?? "unknown";
+                      // A task whose worktree could not be created never got a worker: show it blocked.
+                      const st = task.launchError ? "blocked" : (live?.status ?? "unknown");
                       const badgeColor =
                         st === "working"
                           ? t.working
@@ -1999,6 +2173,9 @@ export default class StampedeMod extends View {
                         )
                         .child(div().text_size(12).text_color(t.foreground).truncate().child(task.title))
                         .child(div().text_size(10.5).text_color(t.dim).truncate().child(`scope: ${(task.write_scope ?? []).join(", ")}`))
+                        .when(Boolean(task.launchError), (el) =>
+                          el.child(div().text_size(10.5).text_color(t.blocked).truncate().child(task.launchError)),
+                        )
                         .when(Boolean(dlg), (el) => el.child(this.renderTrustPanel(t, task, trustKey, trust, openTab)))
                         .when(Boolean(limit), (el) => el.child(this.renderLimitPanel(t, activeRun, task, limit, yellow, openTab)));
                     }),
@@ -2290,6 +2467,18 @@ export default class StampedeMod extends View {
                       ? `Repository: ${this.repo.name} (${this.repo.main})`
                       : "Sign into your harnesses, pick a Leader & Worker pool, and start a coordinated stampede.",
                   ),
+              )
+              .when(Boolean(this.leaderFolder), (el) =>
+                el.child(div().text_size(11).text_color(t.muted).truncate().child(`Leader opens in: ${this.leaderFolder}`)),
+              )
+              .when(Boolean(this.leaderFolder) && !this.repo, (el) =>
+                el.child(
+                  div()
+                    .id("stampede-not-repo")
+                    .text_size(11)
+                    .text_color(t.ansi3 ?? t.working)
+                    .child(`${this.leaderFolder} is not a git repository. Workers will not start until the plan sets "repo".`),
+                ),
               ),
           )
           .when(Boolean(props()?.overlay), (el) =>
