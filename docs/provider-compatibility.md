@@ -45,6 +45,7 @@ See [`docs/model-selection-and-failover.md`](model-selection-and-failover.md) fo
 
 - **Default policy (`requireApprovalPolicy`):** Denies automatic keypresses into folder-trust dialogs and marks the task `needs_human` so a human can inspect and approve the worktree.
 - **Opt-in (`--auto-approve-trust` / `STAMPEDE_AUTO_APPROVE_TRUST=1`):** Intended **only** for controlled fixture validation. Note that accepting a folder-trust dialog causes the underlying harness CLI to record the worktree path in its own user config (e.g., `~/.claude.json` or `~/.codex/config.toml`).
+- **No workers in home or outside git repos (Herdr mod):** The Herdr mod (`herdr-app/mods/stampede`) enforces that workers never launch outside a git repository and never in the user's home folder (`~`), preventing spurious folder-trust dialogs for `~` across all workers (the CLI in `src/` does not enforce this). If the Leader runs outside a git repository, the mod will not start workers until the plan sets a valid `"repo"` path; auto-trust never auto-trusts `~`.
 - **Trust-prompt notes:**
   - **Codex:** Numbered menu with a `›` cursor (`1. Trust and continue` / `2. Quit`), trust applied at the repo root.
   - **Antigravity:** Unnumbered menu with a plain `>` cursor (`Yes, I trust this folder` / `No, exit`).

@@ -144,6 +144,7 @@ The Stampede Herdr GPUI mod (`herdr-app/mods/stampede/main.js`, opened with `Cmd
      4. A specialized resumption prompt is supplied to the replacement agent:
         > *"A previous agent (<old harness>) hit a usage limit partway through this task. Run `git status` and `git diff`, keep any good in-progress work, and continue. Do not reset the worktree."*
    - **2-switch cap:** To prevent circular failover loops between quota-constrained harnesses, Stampede limits failovers to a maximum of **2 switches per task**.
+   - **Repository & worktree safety:** Failover adheres to the no-workers-in-home rule using the resolved run repository: a replacement harness is never opened in the user's home folder or in a non-existent worktree path. If it would, failover is blocked and displays `no fallback available` with the reason instead.
    - **Subsequent round protection:** When dispatching new tasks in later rounds, Stampede consults the limit book and routes tasks away from exhausted harnesses.
 
 4. **Leader Usage-Limit Warning:**

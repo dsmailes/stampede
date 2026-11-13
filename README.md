@@ -45,6 +45,9 @@ The installer mirrors the whole `herdr-app/mods/stampede/` folder, including its
 Inside Herdr.app, press **`Cmd+Shift+S`** (or open the command palette with **`Cmd+Shift+P`** and select **Start Stampede**) to open the **Stampede — Multi-Harness Coordinator** dialog:
 1. **Sign into your harnesses inside Herdr:** Click **Sign in / Open** next to any installed harness (`Claude Code`, `Codex`, `Gemini`, etc.) to open a tab in Herdr and complete login, OAuth, API key setup, or folder-trust approval.
 2. **Choose your Leader & Worker harnesses:** Click **Leader** on the harness you want to plan with, and click **+ Worker** on one or more harnesses to include in your parallel worker pool. Your choices are saved automatically.
+3. **Repository and Leader folder status:** Under the repo line, the setup view shows the folder the Leader will open in. When that folder is not a git repository (such as when launching from your home folder `~`), a yellow warning line alerts:
+   > `<folder> is not a git repository. Workers will not start until the plan sets "repo".`
+   Starting is still allowed (you can plan anywhere), but Stampede automatically appends an instruction to the Leader prompt: `Your folder <folder> is not a git repository: put "repo": "<absolute repo path>" in every plan.` This ensures the Leader includes `"repo"` in every plan so workers know where to launch.
 
 ### 3. Plan with the Leader & Watch the Stampede Run
 
@@ -58,11 +61,20 @@ Click **Start Coordinated Stampede →** (optionally typing your goal first):
 
 ---
 
-## Worker Folder Trust
+## Worker Folder Trust & Repository Safety
 
 Codex, Antigravity and Claude Code ask for folder trust the first time they open a new worktree. The live coordinator panel shows a blocked worker's trust prompt inline with **Trust and continue** / **Quit** / **Open tab** buttons, and ambiguous prompts offer only **Open tab**. A desktop notification fires when a worker becomes blocked.
 
 There is an opt-in **Auto-trust Stampede worktrees** toggle in the setup dialog, off by default; it only accepts unambiguous prompts, only for worktrees under `~/.herdr/worktrees/<repo>/`, at most twice per task, and always notifies. Codex warns that trust applies to the whole repository root and is saved, so it usually prompts once per repo. Stampede symlinks the repo's `node_modules` into new worktrees (excluded via `.git/info/exclude`) so workers can run tests.
+
+### Repository Safety Rules (No Workers in Home)
+
+Stampede enforces a strict repository boundary: **a worker never launches outside a git repository and never in the user's home folder (`~`).**
+
+- **Leader outside a git repository:** If the Leader runs in a folder that is not a git repository (such as `~` or an arbitrary non-repo directory) and the plan has no `"repo"` field, Stampede will **not** dispatch any workers and will **not** mark the plan dispatched. The coordinator dashboard explains the issue (`Leader folder <folder> is not a git repository; add "repo" to the plan`), notifies once, and waits for a plan specifying `"repo"`. Re-emitting the plan with `"repo"` will immediately start dispatching.
+- **Home folder protection:** Even if a home directory is configured as a git repository, Stampede explicitly refuses to launch workers in the user's home directory. Auto-trust will never accept folder trust for `~`.
+- **Worktree creation error isolation:** If `git worktree add` fails for an individual task (for example, if a branch name conflict occurs), Stampede never falls back to opening a space in the home folder. Instead, it marks **only that task blocked**, displays the first line of the git error directly on its dashboard row, notifies once, and continues dispatching the other tasks in the plan.
+- **Failover safety:** Usage-limit failovers also adhere to this rule: a replacement harness is never opened in the home folder or in a non-existent worktree path. If it would, Stampede shows `no fallback available` with the reason instead.
 
 ---
 
@@ -87,6 +99,16 @@ The `@path` may be relative (resolved against the repository) or absolute. Stamp
 
 An inline marker still works if it fits on one screen (under about 40 lines) and contains no backslashes. If Stampede finds a marker it cannot parse, it reports it instead of silently ignoring it.
 
+### Repository (`repo` plan field)
+
+A plan may set an optional top-level `"repo"` field specifying the absolute path of the git repository workers should work in:
+
+- **Type & Constraints:** Must be an absolute POSIX path (starts with `/`), max 1024 characters, no `..` segments, no whitespace-only; trailing slashes are automatically stripped.
+- **Precedence:** When specified, `plan.repo` wins over the Leader's folder (`run.repo`).
+- **Validation:** Must point to a valid git repository (resolving to the root of the main checkout). If the path is not a git repository or equals the user's home folder (`~`), Stampede reports a plan validation error and blocks worker dispatch.
+- **When required:** Required whenever the Leader was started or adopted outside a git repository (such as in `~`).
+- **Safe re-emission:** If the Leader's folder is not a git repository and `"repo"` is omitted, Stampede does not dispatch workers, does not mark the plan dispatched, and displays the reason on the coordinator dashboard (`Leader folder <folder> is not a git repository; add "repo" to the plan`). Prompting the Leader to re-emit the plan with `"repo"` will immediately validate the repository and dispatch the workers.
+
 ### Isolation (`isolation` plan field)
 
 A plan may set an optional top-level `"isolation"` field. When present, it overrides the isolation mode chosen in the setup dialog:
@@ -109,10 +131,10 @@ Each task in a plan can optionally specify model selection, reasoning effort, an
 The Leader emits the approved plan on a single line at the end of the confirmation message:
 
 ```text
-STAMPEDE_PLAN_7b82f1c0: {"planId":"round-1","title":"Auth & Dashboard Tasks","approvedByUser":true,"tasks":[{"id":"auth-api","title":"Auth backend","request":"Implement JWT auth routes in src/auth","write_scope":["src/auth/**"],"depends_on":[],"preferred_harness":"claude","model":"sonnet","fallback":["codex","agy"]},{"id":"metrics-ui","title":"Metrics dashboard UI","request":"Build metrics dashboard component in src/ui","write_scope":["src/ui/**"],"depends_on":[],"preferred_harness":"codex","model":"gpt-5-codex","effort":"high","fallback":["claude"]}]}
+STAMPEDE_PLAN_7b82f1c0: {"planId":"round-1","repo":"/path/to/your/repo","title":"Auth & Dashboard Tasks","approvedByUser":true,"tasks":[{"id":"auth-api","title":"Auth backend","request":"Implement JWT auth routes in src/auth","write_scope":["src/auth/**"],"depends_on":[],"preferred_harness":"claude","model":"sonnet","fallback":["codex","agy"]},{"id":"metrics-ui","title":"Metrics dashboard UI","request":"Build metrics dashboard component in src/ui","write_scope":["src/ui/**"],"depends_on":[],"preferred_harness":"codex","model":"gpt-5-codex","effort":"high","fallback":["claude"]}]}
 ```
 
-*(Never use the reserved `planId: "EXAMPLE"`, which Stampede ignores.)*
+*(Never use the reserved `planId: "EXAMPLE"`, which Stampede ignores. Note that the optional top-level `"repo"` field specifies the absolute path to the target git repository and is required when the Leader is running outside a git repository.)*
 
 #### File Handoff Example
 
@@ -217,6 +239,23 @@ The Herdr GPUI mod (`Cmd+Shift+S`) provides visual controls for model selection 
 | `stop` | `stop [--reason <text>]` | Fence active workers and cancel queued tasks while preserving all worktrees and branches. |
 
 Harness names are case-insensitive, and `antigravity` is accepted as an alias for the Herdr `agy` kind (in `--harness`, the console Leader/Worker prompts, and Leader plan `preferred_harness` values).
+
+---
+
+## Troubleshooting
+
+### Workers ask to trust ~ / open in the home folder
+
+- **Cause:** The Leader was started or adopted from a directory that is not a git repository (such as your home folder `~`), or an older Stampede version dispatched worktrees without validating the repository root.
+- **Fix:**
+  - **Start inside the repository:** Switch your active terminal pane in Herdr to your git repository before opening **Start Stampede** (`Cmd+Shift+S`).
+  - **Set `"repo"` in the plan:** If the Leader runs outside the repository, ask the Leader to set `"repo": "/path/to/your/repo"` in the plan JSON or inline marker.
+  - Stampede strictly enforces that workers **never launch outside a git repository and never in the user's home folder**. If the Leader folder is not a repository and `"repo"` is omitted, the coordinator dashboard alerts you (`Leader folder <folder> is not a git repository; add "repo" to the plan`); re-emit the plan with `"repo"` to start the workers.
+
+### Task blocked with git worktree error
+
+- **Cause:** `git worktree add` failed for an individual task (for example, if the branch `stampede/<task-id>` already exists or the worktree path is locked).
+- **Fix:** Stampede does not fall back to an unmanaged directory or home folder. Instead, it isolates the failure to only that task, displaying the first line of the git error directly on its dashboard row, while continuing to run the other tasks in the plan. Resolve the git conflict (for example, run `git branch -D stampede/<task-id>`) and re-emit or resume the plan.
 
 ---
 
