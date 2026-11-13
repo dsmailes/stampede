@@ -96,6 +96,95 @@ A plan may set an optional top-level `"isolation"` field. When present, it overr
 
 This field replaces the old detection based on request wording (such as "in this same checkout" or "do not commit"). Stampede no longer guesses isolation from task text.
 
+### Per-Task Model, Effort & Fallback Fields
+
+Each task in a plan can optionally specify model selection, reasoning effort, and fallback harnesses:
+
+- **`model`** *(optional string)*: Model ID or alias for the task's assigned harness (e.g. `sonnet`, `opus`, `haiku`, `gpt-5-codex`, `gpt-5`). Must match `/^[A-Za-z0-9._:\/-]{1,80}$/` (1 to 80 characters, alphanumeric plus `._:/-`, no spaces or shell metacharacters). When omitted or empty, the harness default (or run-level default) is used. Invalid values cause plan validation errors.
+- **`effort`** *(optional string, Codex only)*: Reasoning effort level, one of `"low"`, `"medium"`, or `"high"`. Ignored for other harnesses.
+- **`fallback`** *(optional array of strings)*: Ordered list of alternative harnesses to try if the preferred harness hits a usage or quota limit (e.g. `["codex", "agy"]`). Harness aliases are normalized (`antigravity` → `agy`), with duplicates and the preferred harness itself automatically removed.
+
+#### Single-Line Inline Marker Example
+
+The Leader emits the approved plan on a single line at the end of the confirmation message:
+
+```text
+STAMPEDE_PLAN_7b82f1c0: {"planId":"round-1","title":"Auth & Dashboard Tasks","approvedByUser":true,"tasks":[{"id":"auth-api","title":"Auth backend","request":"Implement JWT auth routes in src/auth","write_scope":["src/auth/**"],"depends_on":[],"preferred_harness":"claude","model":"sonnet","fallback":["codex","agy"]},{"id":"metrics-ui","title":"Metrics dashboard UI","request":"Build metrics dashboard component in src/ui","write_scope":["src/ui/**"],"depends_on":[],"preferred_harness":"codex","model":"gpt-5-codex","effort":"high","fallback":["claude"]}]}
+```
+
+*(Never use the reserved `planId: "EXAMPLE"`, which Stampede ignores.)*
+
+#### File Handoff Example
+
+For larger plans, the Leader writes `.stampede/plan-round-1.json` and emits the file reference:
+
+```text
+STAMPEDE_PLAN_7b82f1c0: @.stampede/plan-round-1.json
+```
+
+---
+
+## Model Selection, Fallback & Usage-Limit Failover
+
+Stampede supports per-task and run-level model configuration, automatic CLI flag generation, active usage-limit detection, and safe failover to alternative harnesses.
+
+### Harness Flag Mapping & Model Isolation
+
+When launching a worker agent, Stampede translates the configured model and effort into harness-specific CLI arguments:
+
+| Harness | Normalized Kind | Model Flags | Reasoning Effort Flags | Example Arguments |
+|---|---|---|---|---|
+| **Claude Code** | `claude` | `--model <model>` | N/A | `--model sonnet` |
+| **Codex CLI** | `codex` | `-m <model>` | `-c model_reasoning_effort=<effort>` | `-m gpt-5-codex -c model_reasoning_effort=high` |
+| **Antigravity CLI** | `agy` (alias `antigravity`) | `--model <model>` | N/A (placed before `-i`) | `--model gemini-3.8-flash` |
+| **Other harnesses** | Any other kind | None (warning surfaced) | N/A | *(launches with default harness flags)* |
+
+> [!IMPORTANT]
+> **Fallback harnesses never inherit the original model.** Model names and reasoning parameters are provider-specific. When a task switches to a fallback harness (such as failing over from `claude` with `sonnet` to `codex`), Stampede strips the previous `model` and `effort` (`model: undefined, effort: undefined`) so the fallback agent starts cleanly on its own default configuration.
+
+### Herdr Mod UI & Workflows
+
+The Herdr GPUI mod (`Cmd+Shift+S`) provides visual controls for model selection and limit failover:
+
+1. **Run-Level Default Model Chips (Setup View):**
+   - In the setup dialog, each configured worker harness row features a small clickable model chip.
+   - Clicking cycles through: `(default)` → a short per-harness preset list → back to `(default)`.
+     - **Claude presets:** `opus`, `sonnet`, `haiku`.
+     - **Codex presets:** `gpt-5-codex`, `gpt-5`.
+     - **Antigravity (`agy`):** Shows `(default)` unless a custom model is typed.
+   - Run defaults are persisted across sessions in shared setup (`defaultModels`).
+   - **Precedence:** A task-level `model` explicitly set in the plan always overrides the run-level default.
+
+2. **Dashboard Model Column:**
+   - In the live coordinator dashboard, each worker row displays `id · harness · model` (displaying the assigned model alias or `default`).
+   - If a task was switched by failover, the row clearly indicates the change: `<current-harness> (was <old-harness>)`.
+
+3. **Usage-Limit Detection & Yellow Rows:**
+   - During dashboard polling (polling idle, blocked, or done-without-commit workers at most once every 15s via `hc read --lines 40`), Stampede screens visible terminal output for provider usage, quota, or rate limits.
+   - On detection, Stampede records the event in the run's limit book (`limits`), fires a desktop notification with the parsed reset time, and highlights the worker row in **yellow** with `usage limit: <harness>, resets HH:MM`.
+
+4. **Failover Execution & Gating:**
+   - **Auto-failover toggle (`autoFailover`):** Configured in the setup dialog (default: **OFF**).
+   - **Manual failover:** When `autoFailover` is off, the yellow alert row displays a **`Switch to <fallback>`** button. If no non-exhausted candidate exists, it indicates `no fallback available`.
+   - **Safe worktree handoff:** When failover triggers (automatically or via the switch button), Stampede:
+     1. Terminates the exhausted agent in that worker's tab/terminal (`Ctrl-C` twice, then `exit`).
+     2. Launches the replacement harness in the **exact same worktree and space**.
+     3. Strips the original model and reasoning effort.
+     4. Injects a resumption preamble into the worker prompt: informs the new agent that the previous harness hit a usage limit, instructs it to inspect `git status` and `git diff`, keep all valid work on disk, and proceed without resetting the worktree.
+   - **2-switch cap:** Each task is capped at a maximum of 2 failover switches to avoid thrashing across exhausted providers.
+   - **Dispatch avoidance:** Future task dispatches in subsequent rounds consult the limit book to avoid launching tasks on exhausted harnesses.
+
+5. **Leader Usage-Limit Warning:**
+   - If the Leader agent terminal hits a usage limit, the dashboard displays a prominent red banner: `Leader hit usage limit, resets HH:MM` and notifies once.
+   - The Leader is **never** switched automatically to preserve conversational and project context.
+
+### Limitations & Operational Constraints
+
+- **Visible screen text detection:** Usage-limit detection inspects the last ~25 non-empty lines of visible terminal text using `hc read`. Sentence patterns match provider-specific error phrases (e.g. `usage limit reached`, `quota exceeded`, `RESOURCE_EXHAUSTED`). Code snippets, comments, diff gutters (`+`, `-`, `|`), and prose discussing rate limits are rejected to avoid false positives, but atypical or updated CLI phrasing might not trigger detection.
+- **Best-effort reset times:** Reset timestamps ("resets 3pm", "resets at 15:00", "try again in 2h 13m") are parsed into local time timestamps. If the reset time cannot be parsed or is omitted, Stampede falls back to a default 60-minute cooldown window.
+- **Conversation context loss:** Switching to a fallback harness launches a new agent session. The previous agent's in-memory conversational history is lost, but all files, git commits, and uncommitted edits in the worktree remain intact.
+- **No automatic Leader switching:** Because the Leader holds the top-level plan DAG, user interaction history, and project coordination context, Stampede never replaces the Leader harness automatically. If the Leader is exhausted, wait for quota reset or start a fresh Leader session with another harness.
+
 ---
 
 ## Features
@@ -103,6 +192,8 @@ This field replaces the old detection based on request wording (such as "in this
 - **Native Herdr.app GPUI Dialog ([`herdr-app/mods/stampede/main.js`](herdr-app/mods/stampede/main.js)):** Visual harness discovery via `knownAgents()`, 1-click sign-in tabs, persistent Leader/Worker selection, automatic `STAMPEDE_PLAN_<token>:` detection via `hc read`, and parallel worktree space creation.
 - **Interactive Terminal Console (`start` / `console` / `login`):** Full terminal setup and sign-in flow for `herdr` TUI and CLI sessions ([`src/console.ts`](src/console.ts)).
 - **Worktree-Isolated Concurrent Execution (`run`):** Runs parallel worker harnesses in isolated worktrees on dedicated `stampede/<task-id>` branches pinned to `--base`.
+- **Per-Task Model Selection & Reasoning Effort:** Configurable models and reasoning parameters per task (`claude --model`, `codex -m / -c model_reasoning_effort`, `agy --model`) with UI presets in the setup dialog and plan-level overrides.
+- **Active Usage-Limit Detection & Safe Failover:** Non-intrusive terminal reading detects provider quota exhaustion and rate limits, highlights affected workers, alerts with parsed reset times, and coordinates clean same-worktree failover (capped at 2 switches per task).
 - **Git Ground-Truth Verification:** Never trusts worker self-reports alone; verifies commit ancestry, clean working tree, and `write_scope` boundaries before marking any task `verified`.
 - **Safe Serial Integration (`integrate`):** Merges verified branches in topological order inside an isolated integration worktree onto `stampede/integration` and enforces allowlisted argv-only validation commands (`shell: false`).
 - **Crash Recovery & Stale Worker Fencing (`reconcile`, `pause`, `resume`, `stop`):** Recovers completed commits after coordinator restarts, fences expired/stalled workers before reassignment, and preserves worktrees/branches on failure or `stop`.
@@ -132,6 +223,7 @@ Harness names are case-insensitive, and `antigravity` is accepted as an alias fo
 ## Documentation
 
 - [`herdr-app/RECIPE.md`](herdr-app/RECIPE.md) — Herdr.app mod specification (`herdr.dev/mods` format).
+- [`docs/model-selection-and-failover.md`](docs/model-selection-and-failover.md) — Comprehensive guide to model selection, reasoning effort flags, limit detection, and worktree failover.
 - [`docs/herdr-api-mapping.md`](docs/herdr-api-mapping.md) — Verified Herdr CLI schemas, error codes, and operational behavior.
 - [`docs/provider-compatibility.md`](docs/provider-compatibility.md) — Herdr harness compatibility matrix (including harness aliases such as `antigravity` → `agy`), rate-limit handling, and folder-trust behavior.
 - [`skills/swarm-leader/SKILL.md`](skills/swarm-leader/SKILL.md) — Leader harness skill for conversational planning and orchestration.
