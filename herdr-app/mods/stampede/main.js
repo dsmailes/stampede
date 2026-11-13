@@ -36,6 +36,9 @@ import {
   buildLeaderPrompt,
   buildWorkerPrompt,
   argvForTask,
+  normalizeTask,
+  normalizeHarnessKind,
+  isValidModelName,
 } from "./lib/plan.js";
 import {
   migrateLegacy,
@@ -50,6 +53,7 @@ import {
   adoptLeaderRun,
 } from "./lib/runs.js";
 import { resolveLeaderFolder, focusedCwdIn, repoForFolder } from "./lib/leader-folder.js";
+import { detectUsageLimit, createLimitBook, pickFallback } from "./lib/limits.js";
 
 const SETUP_KEY = "stampede.setup";
 /** All run state goes through lib/runs.js with this adapter (stampede.runs / stampede.active). */
@@ -239,6 +243,77 @@ const ENSURE_EXCLUDE_SH =
   'if [ -s "$f" ] && [ -n "$(tail -c1 "$f")" ]; then printf "\\n" >> "$f"; fi; ' +
   'printf "/node_modules\\n" >> "$f"';
 
+// ---------- models and usage limits ----------
+
+/** Setup-view model chip presets per (normalized) worker harness; the chip cycles (default) -> presets -> back. */
+const MODEL_PRESETS = Object.freeze({
+  claude: ["opus", "sonnet", "haiku"],
+  codex: ["gpt-5-codex", "gpt-5"],
+  agy: [],
+});
+/** Minimum gap between usage-limit screen reads of one worker (and of the Leader). */
+const LIMIT_READ_INTERVAL_MS = 15000;
+const MAX_FAILOVER_SWITCHES_PER_TASK = 2;
+
+/** { harness: model } with normalized harness keys and valid model names only. */
+function sanitizeDefaultModels(obj) {
+  const out = {};
+  if (!obj || typeof obj !== "object") return out;
+  for (const [k, v] of Object.entries(obj)) {
+    const h = normalizeHarnessKind(k);
+    const m = typeof v === "string" ? v.trim() : "";
+    if (h && m && isValidModelName(m)) out[h] = m;
+  }
+  return out;
+}
+
+/** The chip's next value after `current`: null = harness default; `custom` stays in the cycle when not a preset. */
+function nextDefaultModel(harness, current, custom) {
+  const presets = MODEL_PRESETS[normalizeHarnessKind(harness)] ?? [];
+  const list = [null, ...presets];
+  if (custom && !presets.includes(custom)) list.push(custom);
+  const idx = list.indexOf(current ?? null);
+  return list[(idx + 1) % list.length];
+}
+
+/**
+ * model/effort/fallback of one plan task. Uses lib/plan.js normalizeTask; if the task fails it for any
+ * reason (dispatch tolerates more than validation does), validates the three fields on their own.
+ */
+function planTaskModelFields(t, harness, idx) {
+  try {
+    const n = normalizeTask(t, harness, idx);
+    return { model: n.model, effort: n.effort, fallback: Array.isArray(n.fallback) ? n.fallback : [] };
+  } catch {}
+  const pref = normalizeHarnessKind(harness);
+  const rawModel = typeof t?.model === "string" ? t.model.trim() : "";
+  if (rawModel && !isValidModelName(rawModel)) warn(`task ${t?.id ?? idx}: ignoring invalid model "${rawModel}"`);
+  const rawEffort = typeof t?.effort === "string" ? t.effort.trim().toLowerCase() : "";
+  const rawFallback = t?.fallback ?? t?.fallback_harnesses ?? t?.fallbackHarnesses;
+  const fallback = [];
+  for (const f of Array.isArray(rawFallback) ? rawFallback : []) {
+    const h = normalizeHarnessKind(f);
+    if (h && h !== pref && !fallback.includes(h)) fallback.push(h);
+  }
+  return {
+    model: rawModel && isValidModelName(rawModel) ? rawModel : undefined,
+    effort: pref === "codex" && ["low", "medium", "high"].includes(rawEffort) ? rawEffort : undefined,
+    fallback,
+  };
+}
+
+/** Local HH:MM for a reset time, or null. */
+function clockTime(ms) {
+  if (!Number.isFinite(ms)) return null;
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+function resetText(resetAt) {
+  const at = clockTime(resetAt);
+  return at ? `resets ${at}` : "reset time unknown";
+}
+
 function warn(...args) {
   try {
     globalThis.console?.warn?.("[stampede]", ...args);
@@ -273,11 +348,18 @@ export default class StampedeMod extends View {
     this.workers = Array.isArray(saved.workers) && saved.workers.length ? [...saved.workers] : ["claude", "codex"];
     this.isolation = saved.isolation === "tabs" ? "tabs" : "worktrees";
     this.autoTrustWorktrees = saved.autoTrustWorktrees === true;
+    this.autoFailover = saved.autoFailover === true;
+    this.defaultModels = sanitizeDefaultModels(saved.defaultModels);
+    // Typed (non-preset) defaults stay in the chip cycle for this session.
+    this.customModels = { ...this.defaultModels };
 
     // Blocked-worker tracking (dashboard only), keyed by `${runId}:${taskId}`.
     this.trustCache = {}; // { at, pending, terminal, dialog, folder, excerpt }
     this.blockState = {}; // { notified }
     this.autoTrustCounts = {};
+    // Usage-limit watch (dashboard only), keyed by `${runId}:${taskId}` / `${runId}:leader`.
+    this.limitCache = {}; // { at, pending }
+    this.switching = new Set();
 
     this.goalText = "";
     this.goalInput = InputState.new({
@@ -387,6 +469,8 @@ export default class StampedeMod extends View {
       workers: this.workers,
       isolation: this.isolation,
       autoTrustWorktrees: this.autoTrustWorktrees === true,
+      autoFailover: this.autoFailover === true,
+      defaultModels: { ...this.defaultModels },
     });
   }
 
@@ -412,6 +496,32 @@ export default class StampedeMod extends View {
     this.autoTrustWorktrees = !this.autoTrustWorktrees;
     this.saveSetup();
     cx.notify();
+  }
+
+  toggleAutoFailover(cx) {
+    this.autoFailover = !this.autoFailover;
+    this.saveSetup();
+    cx.notify();
+  }
+
+  cycleDefaultModel(key, cx) {
+    const h = normalizeHarnessKind(key);
+    const next = nextDefaultModel(h, this.defaultModels[h] ?? null, this.customModels[h] ?? null);
+    const models = { ...this.defaultModels };
+    if (next) models[h] = next;
+    else delete models[h];
+    this.defaultModels = models;
+    this.saveSetup();
+    cx.notify();
+  }
+
+  /** The installed agent for a harness name (antigravity and agy are the same harness). */
+  agentFor(harness) {
+    const h = normalizeHarnessKind(harness);
+    return (
+      this.agents.find((a) => a.key === harness) ??
+      this.agents.find((a) => normalizeHarnessKind(a.key) === h) ?? { key: harness, name: harness, run: [harness] }
+    );
   }
 
   toggleIsolation(mode, cx) {
@@ -753,6 +863,11 @@ export default class StampedeMod extends View {
       } catch (e) {
         warn("blocked-worker watch failed:", String(e));
       }
+      try {
+        this.watchUsageLimits(own, cx);
+      } catch (e) {
+        warn("usage-limit watch failed:", String(e));
+      }
     }
     for (const r of runs) {
       try {
@@ -941,6 +1056,12 @@ export default class StampedeMod extends View {
       ...(current.history ?? []).flatMap((h) => (h.tasks ?? []).map((t) => t.id)),
       ...previousTasks.map((t) => t.id),
     ]);
+    // Run defaults from the setup view; a task-level model always wins.
+    const defaultModels = sanitizeDefaultModels((shared(SETUP_KEY) ?? {}).defaultModels);
+    // New tasks never go to a harness the run's limit book marks exhausted (when a fallback exists).
+    const book = createLimitBook(current.limits);
+    const now = Date.now();
+    const rerouted = [];
 
     const updated = {
       ...current,
@@ -968,13 +1089,34 @@ export default class StampedeMod extends View {
         }
         allHistoricalIds.add(id);
 
-        const harness = t.preferred_harness || t.harness || current.workers[idx % current.workers.length] || current.leader;
+        const planned = t.preferred_harness || t.harness || current.workers[idx % current.workers.length] || current.leader;
+        const fields = planTaskModelFields(t, planned, idx);
+        let harness = planned;
+        let model = fields.model;
+        let effort = fields.effort;
+        let switchedFrom = null;
+        if (book.isExhausted(planned, now)) {
+          const target = pickFallback(planned, fields.fallback, current.workers, book, now);
+          if (target) {
+            rerouted.push(`${id}: ${planned} → ${target}`);
+            switchedFrom = [planned];
+            harness = target;
+            // The plan's model and effort belong to the planned harness.
+            model = undefined;
+            effort = undefined;
+          }
+        }
+        const runDefault = defaultModels[normalizeHarnessKind(harness)];
         return {
           id,
           title: t.title || id,
           request: t.request || t.description || "",
           write_scope: Array.isArray(t.write_scope) ? t.write_scope : ["**"],
           preferred_harness: harness,
+          ...(model ? { model } : runDefault ? { model: runDefault, modelSource: "default" } : {}),
+          ...(effort ? { effort } : {}),
+          fallback: fields.fallback,
+          ...(switchedFrom ? { switchedFrom } : {}),
           tabName: `${id} (${harness})`,
           branch: `stampede/${id}`,
         };
@@ -992,11 +1134,8 @@ export default class StampedeMod extends View {
       const baseBranch = baseRes.ok && baseRes.out ? baseRes.out : "HEAD";
 
       for (const task of updated.tasks) {
-        const agentObj = this.agents.find((a) => a.key === task.preferred_harness) ?? {
-          key: task.preferred_harness,
-          name: task.preferred_harness,
-          run: [task.preferred_harness],
-        };
+        const agentObj = this.agentFor(task.preferred_harness);
+        task.baseBranch = baseBranch;
         const workerPrompt = buildWorkerPrompt(task, baseBranch, wantsSameCheckout);
 
         if (wantsSameCheckout) {
@@ -1004,7 +1143,7 @@ export default class StampedeMod extends View {
             name: task.tabName,
             space: updated.spaceId,
             folder: updated.repo,
-            argv: argvForTask(agentObj),
+            argv: argvForTask(agentObj, task),
             task: workerPrompt,
           });
           task.tabId = res?.tab ?? null;
@@ -1027,7 +1166,7 @@ export default class StampedeMod extends View {
             folder: wtPath,
             machine: updated.machine,
             tab: task.tabName,
-            argv: argvForTask(agentObj),
+            argv: argvForTask(agentObj, task),
             task: workerPrompt,
           });
           task.tabId = res?.tab ?? null;
@@ -1046,6 +1185,13 @@ export default class StampedeMod extends View {
           : `Launched ${updated.tasks.length} isolated worktree spaces in parallel.`,
         level: "success",
       });
+      if (rerouted.length) {
+        notify({
+          title: "Stampede rerouted tasks away from exhausted harnesses",
+          body: `Usage limit still active, so: ${rerouted.join("; ")}.`,
+          level: "info",
+        });
+      }
     } finally {
       this.dispatching.delete(runId);
       cx.notify();
@@ -1202,6 +1348,256 @@ export default class StampedeMod extends View {
     }
     for (const k of Object.keys(this.trustCache)) if (!seen.has(k)) delete this.trustCache[k];
     for (const k of Object.keys(this.blockState)) if (!seen.has(k)) delete this.blockState[k];
+  }
+
+  /**
+   * Dashboard only: reads idle/blocked/done(-without-commit) workers' screens (at most once per
+   * LIMIT_READ_INTERVAL_MS per worker, never two reads of one worker at once) and the idle Leader's,
+   * and records usage limits in the run's limit book.
+   */
+  watchUsageLimits(activeRun, cx) {
+    if (props()?.mode !== "dashboard") return;
+    if (!activeRun || !isLivePhase(activeRun.phase)) return;
+    const now = Date.now();
+    const seen = new Set();
+    for (const task of activeRun.tasks ?? []) {
+      const key = `${activeRun.id}:${task.id}`;
+      seen.add(key);
+      if (task.finished || task.merged || this.switching.has(key)) continue;
+      const live = this.findWorkerLiveStatus(activeRun, task);
+      const st = live?.status;
+      if (st === "working" && task.limitHit) {
+        // The agent is working again: the limit episode is over.
+        this.updateTask(activeRun.id, task.id, (x) => ({ ...x, limitHit: null }));
+        continue;
+      }
+      if ((st !== "idle" && st !== "blocked" && st !== "done") || !live.terminal) continue;
+      const cache = this.limitCache[key];
+      if (cache && (cache.pending || now - cache.at < LIMIT_READ_INTERVAL_MS)) continue;
+      this.limitCache[key] = { pending: true, at: now };
+      const terminal = live.terminal;
+      const harness = task.preferred_harness;
+      cx.spawn(async (cx) => {
+        let info = null;
+        try {
+          const committed = st === "done" && (await this.taskHasCommits(activeRun, task));
+          if (!committed) {
+            const res = await hc(["read", "--lines", "40", terminal]);
+            if (res.code === 0) info = detectUsageLimit(harness, res.stdout ?? "", Date.now());
+          }
+        } catch (e) {
+          warn(`usage-limit read failed for ${task.id}:`, String(e));
+        } finally {
+          this.limitCache[key] = { pending: false, at: Date.now() };
+        }
+        if (info) this.recordWorkerLimit(activeRun.id, task.id, harness, info, cx);
+        cx.notify();
+      });
+    }
+    this.watchLeaderLimit(activeRun, now, cx);
+    seen.add(`${activeRun.id}:leader`);
+    for (const k of Object.keys(this.limitCache)) if (!seen.has(k)) delete this.limitCache[k];
+  }
+
+  /** True when a done worktree task has commits on its branch beyond its base (it finished). */
+  async taskHasCommits(r, task) {
+    if (r.sameCheckout || !task.worktree || !task.baseBranch) return false;
+    const res = await gitExec(task.worktree, ["rev-list", "--count", `${task.baseBranch}..HEAD`], r.machine);
+    return res.ok && Number(res.out) > 0;
+  }
+
+  watchLeaderLimit(r, now, cx) {
+    const key = `${r.id}:leader`;
+    const terminal = this.leaderTerminalOf(r);
+    if (!terminal) return;
+    const leaderStatus = (typeof agents === "function" ? agents() : []).find((a) => a.address === terminal)?.status;
+    if (leaderStatus === "working") {
+      if (r.leaderLimit) this.patchRun(r.id, (x) => ({ ...x, leaderLimit: null }));
+      return;
+    }
+    const cache = this.limitCache[key];
+    if (cache && (cache.pending || now - cache.at < LIMIT_READ_INTERVAL_MS)) return;
+    this.limitCache[key] = { pending: true, at: now };
+    cx.spawn(async (cx) => {
+      let info = null;
+      let ok = false;
+      try {
+        const res = await hc(["read", "--lines", "40", terminal]);
+        ok = res.code === 0;
+        if (ok) info = detectUsageLimit(r.leader, res.stdout ?? "", Date.now());
+      } catch (e) {
+        warn(`usage-limit read of the Leader failed:`, String(e));
+      } finally {
+        this.limitCache[key] = { pending: false, at: Date.now() };
+      }
+      if (!ok) return;
+      const fresh = getRun(store, r.id);
+      if (!fresh || !isLivePhase(fresh.phase)) return;
+      if (!info) {
+        if (fresh.leaderLimit) putRun(store, { ...fresh, leaderLimit: null });
+        cx.notify();
+        return;
+      }
+      const book = createLimitBook(fresh.limits);
+      book.mark(info.harness, info);
+      const notifyKey = `${info.harness}:${info.resetAt ?? info.line}`;
+      const next = {
+        ...fresh,
+        limits: book.snapshot(),
+        leaderLimit: { harness: info.harness, kind: info.kind, resetAt: info.resetAt, line: info.line, at: Date.now() },
+      };
+      if (fresh.leaderLimitNotified !== notifyKey) {
+        next.leaderLimitNotified = notifyKey;
+        notify({
+          title: "Stampede Leader hit a usage limit",
+          body: `${fresh.repoName}: Leader (${info.harness}) ${resetText(info.resetAt)}. The Leader is not switched automatically.`,
+          level: "error",
+        });
+      }
+      putRun(store, next);
+      cx.notify();
+    });
+  }
+
+  /** Read-modify-write of one run record (no await in between). */
+  patchRun(runId, fn) {
+    const fresh = getRun(store, runId);
+    if (!fresh) return null;
+    const next = fn(fresh);
+    if (next) putRun(store, next);
+    return next;
+  }
+
+  /** Read-modify-write of one task in a run record. */
+  updateTask(runId, taskId, fn) {
+    return this.patchRun(runId, (r) => ({ ...r, tasks: (r.tasks ?? []).map((x) => (x.id === taskId ? fn(x) : x)) }));
+  }
+
+  /** Marks the harness in the run's book, flags the task, notifies once per (run, task, harness), maybe fails over. */
+  recordWorkerLimit(runId, taskId, harness, info, cx) {
+    const fresh = getRun(store, runId);
+    if (!fresh || !isLivePhase(fresh.phase)) return;
+    const task = (fresh.tasks ?? []).find((x) => x.id === taskId);
+    // Ignore a stale read: the task finished or already moved to another harness.
+    if (!task || task.finished || task.merged || task.preferred_harness !== harness) return;
+    const book = createLimitBook(fresh.limits);
+    book.mark(harness, info);
+    const h = normalizeHarnessKind(harness);
+    const notified = Array.isArray(task.limitNotified) ? task.limitNotified : [];
+    const first = !notified.includes(h);
+    const limitHit = { harness: h, kind: info.kind, resetAt: info.resetAt, line: info.line, at: Date.now() };
+    putRun(store, {
+      ...fresh,
+      limits: book.snapshot(),
+      tasks: fresh.tasks.map((x) => (x.id === taskId ? { ...x, limitHit, limitNotified: first ? [...notified, h] : notified } : x)),
+    });
+    const auto = (shared(SETUP_KEY) ?? {}).autoFailover === true;
+    if (first) {
+      notify({
+        title: "Stampede worker hit a usage limit",
+        body: `Task ${taskId} (${harness}) ${resetText(info.resetAt)}.${auto ? " Switching to a fallback harness." : " Use Switch on the dashboard to move it to another harness."}`,
+        level: "info",
+      });
+    }
+    if (auto) this.failoverTask(runId, taskId, cx);
+  }
+
+  /** The harness a limited task would switch to, or a reason it cannot: { target } | { reason }. */
+  failoverTarget(r, task, now = Date.now()) {
+    if ((task.switchedFrom ?? []).length >= MAX_FAILOVER_SWITCHES_PER_TASK) {
+      return { reason: `switch limit reached (${MAX_FAILOVER_SWITCHES_PER_TASK}/${MAX_FAILOVER_SWITCHES_PER_TASK})` };
+    }
+    const target = pickFallback(task.preferred_harness, task.fallback ?? [], r.workers ?? [], createLimitBook(r.limits), now);
+    return target ? { target } : { reason: "no fallback available" };
+  }
+
+  /**
+   * Stops the limited agent and starts the fallback harness in the same folder and space. The
+   * worktree is kept as is; the new agent is told to pick up the in-progress work.
+   */
+  failoverTask(runId, taskId, cx) {
+    const key = `${runId}:${taskId}`;
+    if (this.switching.has(key)) return;
+    const r = getRun(store, runId);
+    const task = (r?.tasks ?? []).find((x) => x.id === taskId);
+    if (!r || !task || !isLivePhase(r.phase)) return;
+    const pick = this.failoverTarget(r, task);
+    if (!pick.target) {
+      this.updateTask(runId, taskId, (x) => ({ ...x, failoverIssue: pick.reason }));
+      cx.notify();
+      return;
+    }
+    const target = pick.target;
+    const old = task.preferred_harness;
+    const live = this.findWorkerLiveStatus(r, task);
+    this.switching.add(key);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        if (live?.terminal) {
+          try {
+            await hc(["keys", live.terminal, "ctrl+c"]);
+            await hc(["keys", live.terminal, "ctrl+c"]);
+            await hc(["send", live.terminal, "exit"]);
+          } catch (e) {
+            warn(`stopping ${old} for ${taskId} failed:`, String(e));
+          }
+        }
+        const sameCheckout = Boolean(r.sameCheckout);
+        let baseBranch = task.baseBranch;
+        if (!baseBranch) {
+          const b = await gitExec(r.repo, ["rev-parse", "--abbrev-ref", "HEAD"], r.machine);
+          baseBranch = b.ok && b.out ? b.out : "HEAD";
+        }
+        const runDefault = sanitizeDefaultModels((shared(SETUP_KEY) ?? {}).defaultModels)[normalizeHarnessKind(target)];
+        // The old model and effort belong to the old harness; only the target's run default applies.
+        const launchTask = { ...task, model: runDefault, effort: undefined };
+        const prompt = [
+          `Note: a previous agent (${old}) hit a usage limit partway through this task.`,
+          `Run git status and git diff first, keep any good in-progress work, and continue from there. Do not reset the worktree.`,
+          ``,
+          buildWorkerPrompt(task, baseBranch, sameCheckout),
+        ].join("\n");
+        const tabName = `${taskId} (${target})`;
+        const res = run("tab.new", {
+          name: tabName,
+          space: task.spaceId ?? live?.spaceId ?? r.spaceId ?? undefined,
+          folder: (!sameCheckout && task.worktree) || r.repo,
+          argv: argvForTask(this.agentFor(target), launchTask),
+          task: prompt,
+        });
+        this.updateTask(runId, taskId, (x) => {
+          const { model: _m, effort: _e, modelSource: _s, failoverIssue: _f, ...rest } = x;
+          return {
+            ...rest,
+            ...(runDefault ? { model: runDefault, modelSource: "default" } : {}),
+            preferred_harness: target,
+            switchedFrom: [...(x.switchedFrom ?? []), old],
+            tabName,
+            tabId: res?.tab ?? null,
+            terminal: res?.terminal ?? null,
+            spaceId: res?.space ?? x.spaceId ?? null,
+            baseBranch,
+            limitHit: null,
+            switchedAt: Date.now(),
+          };
+        });
+        delete this.trustCache[key];
+        delete this.blockState[key];
+        delete this.limitCache[key];
+        notify({
+          title: "Stampede switched a worker",
+          body: `Task ${taskId}: ${old} hit a usage limit; continued with ${target} in the same ${sameCheckout ? "checkout" : "worktree"}.`,
+          level: "info",
+        });
+      } catch (e) {
+        warn(`failover of ${taskId} failed:`, String(e));
+        this.updateTask(runId, taskId, (x) => ({ ...x, failoverIssue: `switch failed: ${String(e)}` }));
+      } finally {
+        this.switching.delete(key);
+        cx.notify();
+      }
+    });
   }
 
   notifyBlocked(task, isTrust) {
@@ -1452,6 +1848,17 @@ export default class StampedeMod extends View {
       .when(!isLivePhase(activeRun.phase), (el) =>
         el.child(div().text_size(11.5).text_color(t.muted).child(`This run has ended (${activeRun.phase}). Start a new one from Configure…`)),
       )
+      .when(isLivePhase(activeRun.phase) && Boolean(activeRun.leaderLimit), (el) =>
+        el.child(
+          div()
+            .id("stampede-leader-limit")
+            .text_size(11.5)
+            .font_semibold()
+            .text_color(red)
+            .truncate()
+            .child(`Leader hit usage limit, ${resetText(activeRun.leaderLimit?.resetAt)}`),
+        ),
+      )
       .when(isLivePhase(activeRun.phase) && !leaderTerm, (el) =>
         el.child(notice("stampede-leader-missing", red, "Leader not found (ambiguous or closed)", [
           activeRun.leaderTerminal ? `Was ${activeRun.leaderTerminal}; it is no longer live.` : `No unique "${leaderName}" tab in space ${spaceName}.`,
@@ -1539,8 +1946,13 @@ export default class StampedeMod extends View {
                       const trustKey = `${activeRun.id}:${task.id}`;
                       const trust = st === "blocked" ? this.trustCache?.[trustKey] : null;
                       const dlg = trust?.dialog ?? null;
-                      // Expanded trust card: buttons handle clicks, so the card itself is not clickable.
-                      const expanded = Boolean(dlg);
+                      const limit = st !== "working" ? (task.limitHit ?? null) : null;
+                      const switchedFrom = Array.isArray(task.switchedFrom) ? task.switchedFrom : [];
+                      const harnessText = switchedFrom.length
+                        ? `${task.preferred_harness} (was ${switchedFrom[switchedFrom.length - 1]})`
+                        : task.preferred_harness;
+                      // Expanded trust/limit card: buttons handle clicks, so the card itself is not clickable.
+                      const expanded = Boolean(dlg) || Boolean(limit);
                       return v_flex()
                         .id(`task-card-${task.id}`)
                         .p(10)
@@ -1548,7 +1960,7 @@ export default class StampedeMod extends View {
                         .rounded(8)
                         .bg(t.background)
                         .border(1)
-                        .border_color(st === "blocked" ? t.blocked : t.border)
+                        .border_color(limit ? yellow : st === "blocked" ? t.blocked : t.border)
                         .when(!expanded, (el) =>
                           el
                             .cursor_pointer()
@@ -1565,7 +1977,7 @@ export default class StampedeMod extends View {
                                 .items_center()
                                 .when(st === "working", (d) => d.child(svg("mods/workspace-chrome/spinner.svg").size(12).text_color(t.working).spin(900)))
                                 .when(st !== "working", (d) => d.child(div().size(8).rounded(4).bg(badgeColor)))
-                                .child(div().font_semibold().text_color(t.foreground).child(`${task.id} · ${task.preferred_harness}`)),
+                                .child(div().font_semibold().text_color(t.foreground).child(`${task.id} · ${harnessText} · ${task.model || "default"}`)),
                             )
                             .child(
                               h_flex()
@@ -1588,7 +2000,8 @@ export default class StampedeMod extends View {
                         )
                         .child(div().text_size(12).text_color(t.foreground).truncate().child(task.title))
                         .child(div().text_size(10.5).text_color(t.dim).truncate().child(`scope: ${(task.write_scope ?? []).join(", ")}`))
-                        .when(expanded, (el) => el.child(this.renderTrustPanel(t, task, trustKey, trust, openTab)));
+                        .when(Boolean(dlg), (el) => el.child(this.renderTrustPanel(t, task, trustKey, trust, openTab)))
+                        .when(Boolean(limit), (el) => el.child(this.renderLimitPanel(t, activeRun, task, limit, yellow, openTab)));
                     }),
                   ),
               )
@@ -1653,6 +2066,53 @@ export default class StampedeMod extends View {
       );
   }
 
+  renderLimitPanel(t, activeRun, task, limit, yellow, openTab) {
+    const key = `${activeRun.id}:${task.id}`;
+    const switching = this.switching.has(key);
+    const auto = (shared(SETUP_KEY) ?? {}).autoFailover === true;
+    const pick = this.failoverTarget(activeRun, task);
+    const button = (id, label, primary, onClick) =>
+      div()
+        .id(`${id}-${task.id}`)
+        .px(9)
+        .py(4)
+        .rounded(5)
+        .bg(primary ? t.accent : t.raised)
+        .text_size(11)
+        .font_semibold()
+        .text_color(primary ? t.accent_foreground : t.muted)
+        .cursor_pointer()
+        .hover((s) => (primary ? s.bg(t.solid).text_color(t.solid_foreground) : s.bg(t.hover).text_color(t.foreground)))
+        .on_click(onClick)
+        .child(label);
+    const status = switching
+      ? `Switching to ${pick.target ?? "fallback"}…`
+      : pick.target
+        ? auto
+          ? `Auto-failover will switch to ${pick.target}`
+          : null
+        : pick.reason;
+    return v_flex()
+      .p(8)
+      .gap(4)
+      .rounded(6)
+      .bg(t.raised)
+      .child(div().text_size(11).font_semibold().text_color(yellow).truncate().child(`usage limit: ${limit.harness}, ${resetText(limit.resetAt)}`))
+      .when(Boolean(limit.line), (el) => el.child(div().text_size(10.5).text_color(t.muted).truncate().child(limit.line)))
+      .when(Boolean(status), (el) => el.child(div().text_size(11).text_color(t.foreground).truncate().child(status)))
+      .when(Boolean(task.failoverIssue) && task.failoverIssue !== pick.reason, (el) =>
+        el.child(div().text_size(10.5).text_color(t.blocked).truncate().child(task.failoverIssue)),
+      )
+      .child(
+        h_flex()
+          .gap(6)
+          .when(Boolean(pick.target) && !auto && !switching, (el) =>
+            el.child(button("limit-switch", `Switch to ${pick.target}`, true, (_e, cx) => this.failoverTask(activeRun.id, task.id, cx))),
+          )
+          .child(button("limit-open", "Open tab", false, () => openTab())),
+      );
+  }
+
   renderAgentRow(t, a) {
     const isLeader = this.leader === a.key;
     const isWorker = this.workers.includes(a.key);
@@ -1680,6 +2140,23 @@ export default class StampedeMod extends View {
           .child(div().text_size(12.8).text_color(a.installed ? t.foreground : t.dim).truncate().child(a.name))
           .child(div().text_size(10.5).text_color(t.dim).child(a.installed ? `${a.key} · installed` : `${a.key} · not found`)),
       )
+      .when(a.installed && isWorker, (el) => {
+        const model = this.defaultModels[normalizeHarnessKind(a.key)] ?? null;
+        return el.child(
+          div()
+            .id(`model-${a.key}`)
+            .px(7)
+            .py(3)
+            .rounded(5)
+            .bg(t.raised)
+            .text_size(10.5)
+            .text_color(model ? t.foreground : t.dim)
+            .cursor_pointer()
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .on_click((_e, cx) => this.cycleDefaultModel(a.key, cx))
+            .child(model ?? "(default)"),
+        );
+      })
       .when(a.installed, (el) =>
         el
           .child(
@@ -1902,6 +2379,32 @@ export default class StampedeMod extends View {
           )
           .child(div().text_size(12).text_color(t.foreground).child("Auto-trust Stampede worktrees"))
           .child(div().text_size(10.5).text_color(t.dim).truncate().child("accepts folder trust only under ~/.herdr/worktrees/<repo>/, max 2 per task")),
+      )
+      .child(
+        h_flex()
+          .id("auto-failover-toggle")
+          .px(10)
+          .py(6)
+          .gap(8)
+          .rounded(7)
+          .bg(t.raised)
+          .items_center()
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.toggleAutoFailover(cx))
+          .child(
+            div()
+              .px(6)
+              .py(1)
+              .rounded(4)
+              .text_size(10.5)
+              .font_semibold()
+              .bg(this.autoFailover ? t.accent : t.surface)
+              .text_color(this.autoFailover ? t.accent_foreground : t.muted)
+              .child(this.autoFailover ? "On" : "Off"),
+          )
+          .child(div().text_size(12).text_color(t.foreground).child("Auto-failover on usage limits"))
+          .child(div().text_size(10.5).text_color(t.dim).truncate().child("switches a limited worker to its fallback harness, max 2 per task; off = Switch button")),
       )
       .child(
         div()
