@@ -1106,7 +1106,8 @@ export default class StampedeMod extends View {
             effort = undefined;
           }
         }
-        const runDefault = defaultModels[normalizeHarnessKind(harness)];
+        // A rerouted task runs the fallback harness with no model, like a live failover.
+        const runDefault = switchedFrom ? undefined : defaultModels[normalizeHarnessKind(harness)];
         return {
           id,
           title: t.title || id,
@@ -1549,9 +1550,8 @@ export default class StampedeMod extends View {
           const b = await gitExec(r.repo, ["rev-parse", "--abbrev-ref", "HEAD"], r.machine);
           baseBranch = b.ok && b.out ? b.out : "HEAD";
         }
-        const runDefault = sanitizeDefaultModels((shared(SETUP_KEY) ?? {}).defaultModels)[normalizeHarnessKind(target)];
-        // The old model and effort belong to the old harness; only the target's run default applies.
-        const launchTask = { ...task, model: runDefault, effort: undefined };
+        // The old model and effort belong to the old harness; the fallback runs with its own default.
+        const launchTask = { ...task, model: undefined, effort: undefined };
         const prompt = [
           `Note: a previous agent (${old}) hit a usage limit partway through this task.`,
           `Run git status and git diff first, keep any good in-progress work, and continue from there. Do not reset the worktree.`,
@@ -1570,7 +1570,6 @@ export default class StampedeMod extends View {
           const { model: _m, effort: _e, modelSource: _s, failoverIssue: _f, ...rest } = x;
           return {
             ...rest,
-            ...(runDefault ? { model: runDefault, modelSource: "default" } : {}),
             preferred_harness: target,
             switchedFrom: [...(x.switchedFrom ?? []), old],
             tabName,
