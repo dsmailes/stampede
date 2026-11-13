@@ -264,12 +264,12 @@ Harness names are case-insensitive, and `antigravity` is accepted as an alias fo
 - **Cause:** The coordinator monitors the Leader's terminal output for plan markers (`STAMPEDE_PLAN_<token>:`). A marker may not be picked up immediately if the marker path wrapped across lines in a narrow pane, if the marker scrolled off the visible screen while the Leader continued working, if the coordinator is waiting on an active worker or dispatch lock, or if dashboard polling stalled.
 - **Fix:**
   - **Keep the marker on one line and short:** Prefer relative repository paths such as `@.stampede/plan-<planId>.json` (for example, `@.stampede/plan-round-1.json`). Long absolute paths can wrap across multiple lines in narrow panes; although Stampede automatically rejoins wrapped paths across continuation lines, keeping the path short is safer.
-  - **Print the marker as the last line of the reply:** Have the Leader emit the marker as the final line of its message and stop. While the Leader is working, Herdr only exposes its visible screen. Stampede remembers any marker it has seen and launches it, but if a marker scrolls offscreen while the Leader continues running, Stampede will pick it up only once the Leader goes idle.
+  - **Print the marker as the last line of the reply:** Have the Leader emit the marker as the final line of its message and stop. While the Leader is working, Herdr only exposes its visible screen. A marker that Stampede sees on any read is remembered ("marker pending") and launches even after it scrolls off; only a marker that scrolled off before any read was taken is picked up when the Leader goes idle.
   - **Check the dashboard header labels:** The coordinator header displays real-time read and dispatch states after "last read":
     - `"screen only, Leader working"`: Herdr is reading only the visible screen because the Leader is actively running. Stampede will dispatch pending markers or read full history once the Leader pauses.
     - `"waiting: <reason>"` (for example, `"waiting: worker running"`, `"waiting: dispatching"`, or `"waiting: no leader terminal"`): Polling is temporarily deferred while workers are running or another operation is completing.
     - `"marker pending"`: A valid plan marker was detected on screen and is queued for dispatch.
-  - **If nothing happens:** Verify that the header's "last read" timestamp is moving. If polling has stalled or the view appears unresponsive, press **`Cmd+Shift+S`** (`Ctrl+Shift+S` on Linux/Windows) to reopen and reload the Stampede pane.
+  - **If nothing happens:** Verify that the header's "last read" timestamp is moving. If polling has stalled or the view appears unresponsive, press **`Cmd+Shift+S`** to reopen and reload the Stampede pane.
 
 ---
 
