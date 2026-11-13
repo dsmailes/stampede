@@ -440,15 +440,33 @@ export async function runTasks(d: Deps, o: ConcurrentRunOptions): Promise<Concur
 
   while (true) {
     if (!stopScheduling) {
-      // scheduleReady accepts global preferences. Claim one lease per call so the
-      // preference order can be derived from that task's persisted fallback list.
+      // Claim one task at a time so each scheduling call uses that task's own
+      // fallback order. Keep other ready tasks out of the scheduler's candidate
+      // set, while preserving the full store for active-task and harness state.
       const leases: ScheduledLease[] = [];
+      const dependencySnapshot = new Map(store.listTasks().map((x) => [x.contract.id, x]));
+      const readyTasks = store.listTasks("ready").filter((r) => unsatisfiedDeps(r.contract, dependencySnapshot).length === 0);
+      const triedTaskIds = new Set<string>();
       while (true) {
-        const ready = store.listTasks("ready").find((r) => unsatisfiedDeps(r.contract, new Map(store.listTasks().map((x) => [x.contract.id, x]))).length === 0);
         const activeCount = store.listTasks().filter((r) => ["leased", "running", "reported"].includes(r.state)).length;
-        if (!ready || activeCount >= maxConcurrency) break;
+        if (activeCount >= maxConcurrency) break;
+        const ready = readyTasks.find((r) => !triedTaskIds.has(r.contract.id) && store.getTask(r.contract.id)?.state === "ready");
+        if (!ready) break;
+        triedTaskIds.add(ready.contract.id);
         const taskFallback = ready.contract.fallback_harnesses ?? [];
-        const nextLease = scheduleReady(store, {
+        const scopedStore = new Proxy(store, {
+          get(target, property) {
+            if (property === "listTasks") {
+              return (state?: Parameters<Store["listTasks"]>[0]) => {
+                const records = target.listTasks(state);
+                return records.filter((record) => record.state !== "ready" || record.contract.id === ready.contract.id);
+              };
+            }
+            const value = Reflect.get(target, property, target) as unknown;
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+        const nextLease = scheduleReady(scopedStore, {
           maxConcurrency: activeCount + 1,
           availableHarnesses: o.availableHarnesses,
           fallbackHarness: o.fallbackHarness,
@@ -463,7 +481,7 @@ export async function runTasks(d: Deps, o: ConcurrentRunOptions): Promise<Concur
           now: o.now,
           idGen: o.idGen,
         });
-        if (nextLease.length === 0) break;
+        if (nextLease.length === 0) continue;
         leases.push(...nextLease);
       }
       for (const lease of leases) {

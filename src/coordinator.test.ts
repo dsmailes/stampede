@@ -82,6 +82,41 @@ test("coordinator: rate-limit requeue prioritizes that task's fallback order", a
   assert.deepEqual(started[1]!.agentArgs, []);
   store.close();
 });
+
+test("coordinator: later ready task uses its own fallback order", async () => {
+  const store = new Store(":memory:");
+  planTask(store, { request: "A", writeScope: ["src/**"], id: "task-a", harness: "claude", fallback: ["codex"], requiredSkills: ["special-skill"] }, "claude");
+  planTask(store, { request: "B", writeScope: ["src/**"], id: "task-b", harness: "agy", fallback: ["claude"] }, "agy");
+  store.recordHarnessRateLimit("claude", Date.now() + 60_000, "cooldown");
+  const started: Record<string, unknown>[] = [];
+  const f = fakes({ herdr: {
+    startAgent: async (o: Record<string, unknown>) => { started.push(o); return { status: "started", name: String(o.name), attempts: [String(o.name)], trustAccepted: true, raw: {} }; },
+  } });
+  await runTasks({ store, herdr: f.herdr, git: f.git }, {
+    repo: "/repo", availableHarnesses: ["claude", "agy"], installedSkillsByHarness: { agy: [] }, maxConcurrency: 1,
+  });
+  assert.equal(started.length, 1);
+  assert.ok(String(started[0]!.name).startsWith("st-task-b-"));
+  assert.equal(started[0]!.kind, "agy");
+  store.close();
+});
+
+test("coordinator: task's own fallback order still applies", async () => {
+  const store = new Store(":memory:");
+  planTask(store, { request: "A", writeScope: ["src/**"], id: "task-a", harness: "claude", fallback: ["codex"] }, "claude");
+  planTask(store, { request: "B", writeScope: ["src/**"], id: "task-b", harness: "agy" }, "agy");
+  store.recordHarnessRateLimit("claude", Date.now() + 60_000, "cooldown");
+  const started: Record<string, unknown>[] = [];
+  const f = fakes({ herdr: {
+    startAgent: async (o: Record<string, unknown>) => { started.push(o); return { status: "started", name: String(o.name), attempts: [String(o.name)], trustAccepted: true, raw: {} }; },
+  } });
+  await runTasks({ store, herdr: f.herdr, git: f.git }, {
+    repo: "/repo", availableHarnesses: ["claude", "codex", "agy"], maxConcurrency: 1,
+  });
+  assert.ok(String(started[0]!.name).startsWith("st-task-a-"));
+  assert.equal(started[0]!.kind, "codex");
+  store.close();
+});
 const opts = { repo: "/repo", cleanupOnVerified: true };
 const states = (s: Store) => s.listEvents("t1").map((e) => e.to_state);
 
