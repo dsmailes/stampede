@@ -131,7 +131,7 @@ Each task in a plan can optionally specify model selection, reasoning effort, an
 The Leader emits the approved plan on a single line at the end of the confirmation message:
 
 ```text
-STAMPEDE_PLAN_7b82f1c0: {"planId":"round-1","repo":"/Users/you/projects/stampede","title":"Auth & Dashboard Tasks","approvedByUser":true,"tasks":[{"id":"auth-api","title":"Auth backend","request":"Implement JWT auth routes in src/auth","write_scope":["src/auth/**"],"depends_on":[],"preferred_harness":"claude","model":"sonnet","fallback":["codex","agy"]},{"id":"metrics-ui","title":"Metrics dashboard UI","request":"Build metrics dashboard component in src/ui","write_scope":["src/ui/**"],"depends_on":[],"preferred_harness":"codex","model":"gpt-5-codex","effort":"high","fallback":["claude"]}]}
+STAMPEDE_PLAN_7b82f1c0: {"planId":"round-1","repo":"/path/to/your/repo","title":"Auth & Dashboard Tasks","approvedByUser":true,"tasks":[{"id":"auth-api","title":"Auth backend","request":"Implement JWT auth routes in src/auth","write_scope":["src/auth/**"],"depends_on":[],"preferred_harness":"claude","model":"sonnet","fallback":["codex","agy"]},{"id":"metrics-ui","title":"Metrics dashboard UI","request":"Build metrics dashboard component in src/ui","write_scope":["src/ui/**"],"depends_on":[],"preferred_harness":"codex","model":"gpt-5-codex","effort":"high","fallback":["claude"]}]}
 ```
 
 *(Never use the reserved `planId: "EXAMPLE"`, which Stampede ignores. Note that the optional top-level `"repo"` field specifies the absolute path to the target git repository and is required when the Leader is running outside a git repository.)*
@@ -249,7 +249,7 @@ Harness names are case-insensitive, and `antigravity` is accepted as an alias fo
 - **Cause:** The Leader was started or adopted from a directory that is not a git repository (such as your home folder `~`), or an older Stampede version dispatched worktrees without validating the repository root.
 - **Fix:**
   - **Start inside the repository:** Switch your active terminal pane in Herdr to your git repository before opening **Start Stampede** (`Cmd+Shift+S`).
-  - **Set `"repo"` in the plan:** If the Leader runs outside the repository, ask the Leader to set `"repo": "/absolute/path/to/repo"` in the plan JSON or inline marker.
+  - **Set `"repo"` in the plan:** If the Leader runs outside the repository, ask the Leader to set `"repo": "/path/to/your/repo"` in the plan JSON or inline marker.
   - Stampede strictly enforces that workers **never launch outside a git repository and never in the user's home folder**. If the Leader folder is not a repository and `"repo"` is omitted, the coordinator dashboard alerts you (`Leader folder <folder> is not a git repository; add "repo" to the plan`); re-emit the plan with `"repo"` to start the workers.
 
 ### Task blocked with git worktree error
