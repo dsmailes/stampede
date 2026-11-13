@@ -72,7 +72,7 @@ export interface HarnessHealthRecord {
   updated_at: number;
 }
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export interface LeaseInfo {
   workerId: string;
@@ -121,7 +121,10 @@ CREATE TABLE IF NOT EXISTS tasks (
   report TEXT,
   verified_commit TEXT,
   integrated_commit TEXT,
-  integration_branch TEXT
+  integration_branch TEXT,
+  model TEXT,
+  effort TEXT,
+  fallback_harnesses TEXT
 );
 CREATE TABLE IF NOT EXISTS task_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -154,6 +157,9 @@ const ADDED_COLUMNS = [
   "verified_commit TEXT",
   "integrated_commit TEXT",
   "integration_branch TEXT",
+  "model TEXT",
+  "effort TEXT",
+  "fallback_harnesses TEXT",
 ];
 
 export class Store {
@@ -225,19 +231,22 @@ export class Store {
             report TEXT,
             verified_commit TEXT,
             integrated_commit TEXT,
-            integration_branch TEXT
+            integration_branch TEXT,
+            model TEXT,
+            effort TEXT,
+            fallback_harnesses TEXT
           );
           INSERT INTO tasks_v2 (
             id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
             validation_commands,preferred_harness,required_skills,risk,state,
             worker_id,worktree_path,branch,lease_token,attempt,lease_expires_at,
-            workspace_id,report,verified_commit,integrated_commit,integration_branch
+            workspace_id,report,verified_commit,integrated_commit,integration_branch,model,effort,fallback_harnesses
           )
           SELECT
             id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
             validation_commands,preferred_harness,required_skills,risk,state,
             worker_id,worktree_path,branch,lease_token,attempt,lease_expires_at,
-            workspace_id,report,verified_commit,integrated_commit,integration_branch
+            workspace_id,report,verified_commit,integrated_commit,integration_branch,model,effort,fallback_harnesses
           FROM tasks;
           DROP TABLE tasks;
           ALTER TABLE tasks_v2 RENAME TO tasks;
@@ -432,14 +441,15 @@ export class Store {
       this.db
         .prepare(
           `INSERT INTO tasks (id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
-           validation_commands,preferred_harness,required_skills,risk,state)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+           validation_commands,preferred_harness,required_skills,risk,state,model,effort,fallback_harnesses)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           c.id, c.title, c.objective, JSON.stringify(c.depends_on), JSON.stringify(c.write_scope),
           JSON.stringify(c.read_scope), JSON.stringify(c.acceptance_criteria),
           JSON.stringify(c.validation_commands), c.preferred_harness, JSON.stringify(c.required_skills),
-          c.risk, state,
+          c.risk, state, c.model ?? null, c.effort ?? null,
+          c.fallback_harnesses === undefined ? null : JSON.stringify(c.fallback_harnesses),
         );
       this.logEvent(c.id, null, state, "inserted");
     });
@@ -530,6 +540,11 @@ function toRecord(row: Record<string, unknown>): TaskRecord {
   }
   if (row.integration_branch !== undefined && row.integration_branch !== null) {
     rec.integration_branch = row.integration_branch as string;
+  }
+  if (row.model !== undefined && row.model !== null) rec.contract.model = row.model as string;
+  if (row.effort !== undefined && row.effort !== null) rec.contract.effort = row.effort as TaskContract["effort"];
+  if (row.fallback_harnesses !== undefined && row.fallback_harnesses !== null) {
+    rec.contract.fallback_harnesses = JSON.parse(row.fallback_harnesses as string) as string[];
   }
   return rec;
 }

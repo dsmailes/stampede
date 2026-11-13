@@ -36,10 +36,6 @@ export interface PlanInput {
   fallback?: string[];
 }
 
-// The current SQLite task row predates these plan-only fields. Keep them attached to
-// contracts created in this process until the storage schema is migrated.
-const planOptionsByTask = new Map<string, Pick<TaskContract, "model" | "effort" | "fallback_harnesses">>();
-
 function isTaskContract(x: PlanInput | TaskContract): x is TaskContract {
   return "objective" in x && "write_scope" in x;
 }
@@ -67,7 +63,6 @@ export function buildContract(p: PlanInput, harness: string): TaskContract {
     ...(p.effort !== undefined ? { effort: p.effort } : {}),
     ...(p.fallback !== undefined ? { fallback_harnesses: [...new Set(p.fallback.map(normalizeHarnessKind))].filter((h) => h !== normalizeHarnessKind(p.harness ?? harness)) } : {}),
   };
-  planOptionsByTask.set(contract.id, { model: contract.model, effort: contract.effort, fallback_harnesses: contract.fallback_harnesses });
   return contract;
 }
 
@@ -203,7 +198,7 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
   }
 
   const stored = preLeased ? preLeased.contract : rec.contract;
-  const c = { ...stored, ...(planOptionsByTask.get(taskId) ?? {}) };
+  const c = stored;
   const harness = preLeased ? preLeased.harness : c.preferred_harness;
   const result = (r: Omit<RunResult, "taskId">): RunResult => ({ taskId, harness, ...r });
 
@@ -276,7 +271,7 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
 
   let started: StartOutcome;
   try {
-    const modelConfig = modelArgsFor(harness, harness === normalizeHarnessKind(c.preferred_harness) ? c.model : undefined, c.effort);
+    const modelConfig = modelArgsFor(harness, harness === normalizeHarnessKind(rec.contract.preferred_harness) ? c.model : undefined, c.effort);
     if (modelConfig.warning) warn(modelConfig.warning);
     started = await herdr.startAgent({
       name: workerId, kind: harness, paneId: wt.rootPaneId,
@@ -445,21 +440,32 @@ export async function runTasks(d: Deps, o: ConcurrentRunOptions): Promise<Concur
 
   while (true) {
     if (!stopScheduling) {
-      const leases = scheduleReady(store, {
-        maxConcurrency,
-        availableHarnesses: o.availableHarnesses,
-        fallbackHarness: o.fallbackHarness,
-        preferredHarnesses: [...new Set([...(o.preferredHarnesses ?? []), ...store.listTasks().flatMap((r) => r.contract.fallback_harnesses ?? [])])],
-        allowAutoFallback: o.allowAutoFallback,
-        harnessCaps: o.harnessCaps,
-        reservedCapacity: o.reservedCapacity,
-        installedSkillsByHarness: o.installedSkillsByHarness,
-        harnessCapabilities: o.harnessCapabilities,
-        ignoreCooldowns: o.ignoreCooldowns,
-        leaseMs: o.leaseMs,
-        now: o.now,
-        idGen: o.idGen,
-      });
+      // scheduleReady accepts global preferences. Claim one lease per call so the
+      // preference order can be derived from that task's persisted fallback list.
+      const leases: ScheduledLease[] = [];
+      while (true) {
+        const ready = store.listTasks("ready").find((r) => unsatisfiedDeps(r.contract, new Map(store.listTasks().map((x) => [x.contract.id, x]))).length === 0);
+        const activeCount = store.listTasks().filter((r) => ["leased", "running", "reported"].includes(r.state)).length;
+        if (!ready || activeCount >= maxConcurrency) break;
+        const taskFallback = ready.contract.fallback_harnesses ?? [];
+        const nextLease = scheduleReady(store, {
+          maxConcurrency: activeCount + 1,
+          availableHarnesses: o.availableHarnesses,
+          fallbackHarness: o.fallbackHarness,
+          preferredHarnesses: [...new Set([...taskFallback, ...(o.preferredHarnesses ?? [])])],
+          allowAutoFallback: o.allowAutoFallback,
+          harnessCaps: o.harnessCaps,
+          reservedCapacity: o.reservedCapacity,
+          installedSkillsByHarness: o.installedSkillsByHarness,
+          harnessCapabilities: o.harnessCapabilities,
+          ignoreCooldowns: o.ignoreCooldowns,
+          leaseMs: o.leaseMs,
+          now: o.now,
+          idGen: o.idGen,
+        });
+        if (nextLease.length === 0) break;
+        leases.push(...nextLease);
+      }
       for (const lease of leases) {
         launchLease(lease);
       }
