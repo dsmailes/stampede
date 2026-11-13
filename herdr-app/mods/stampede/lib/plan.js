@@ -49,8 +49,33 @@ function jsonStringState(s) {
   return { inString, openAt, escaped };
 }
 
+/** Strips the TUI gutters/bullets a wrapped line can start or end with. */
+function stripGutters(line) {
+  return line.replace(/^[\s│┃▏▕┆╎•*>]+/g, "").replace(/[\s│┃▏▕┆╎]+$/g, "");
+}
+const PATH_CONTINUATION = /^[A-Za-z0-9._~/@+-]+$/;
+const MAX_REF_CONTINUATIONS = 3;
+
+/**
+ * Candidates for an `@path` ref that a narrow pane may have wrapped: the first-line ref joined with
+ * up to 3 following lines, longest first; the plain first-line ref is last. A following line joins
+ * only when it is a single path-character token (after gutters); joining stops at the first that is not.
+ */
+function wrappedRefCandidates(ref, restOfFirstLine, followingLines) {
+  const refs = [ref];
+  if (/\S/.test(restOfFirstLine.replace(/[│┃▏▕┆╎]/g, ""))) return refs;
+  let joined = ref;
+  for (const line of followingLines.slice(0, MAX_REF_CONTINUATIONS)) {
+    const part = stripGutters(line);
+    if (!PATH_CONTINUATION.test(part)) break;
+    joined += part;
+    refs.unshift(joined);
+  }
+  return refs;
+}
+
 function smartJoinWrappedJson(fromBrace) {
-  const lines = fromBrace.split(/\r?\n/).map((l) => l.replace(/^[\s│┃▏▕┆╎•*>]+/g, "").replace(/[\s│┃▏▕┆╎]+$/g, ""));
+  const lines = fromBrace.split(/\r?\n/).map(stripGutters);
   let out = "";
   for (const part of lines) {
     if (!part) continue;
@@ -106,10 +131,14 @@ export function extractPlanMarker(text, prefix) {
     if (!sawPrefix) lastPrefix = idx;
     sawPrefix = true; searchFrom = idx;
     const after = text.slice(idx + prefix.length);
-    const firstLine = after.split(/\r?\n/)[0] ?? "";
+    const afterLines = after.split(/\r?\n/);
+    const firstLine = afterLines[0] ?? "";
     if (/^\s*`<|^\s*<single-line/i.test(firstLine)) continue;
     const file = firstLine.match(/^\s*@([^\s]+)/);
-    if (file) return { status: "file", ref: file[1] };
+    if (file) {
+      const refs = wrappedRefCandidates(file[1], firstLine.slice(file[0].length), afterLines.slice(1));
+      return { status: "file", ref: file[1], refs };
+    }
     const brace = after.indexOf("{");
     if (brace === -1) continue;
     const fromBrace = after.slice(brace);
@@ -257,7 +286,7 @@ export function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
     `1. Inspect the repository in read-only mode (do not edit files in this Leader tab).`,
     `2. Propose a parallel task breakdown where independent tasks have disjoint write_scope globs and assign each task a preferred_harness from [${wList}]. Tasks can optionally specify "model" (e.g. ${modelExamples}), "effort" (codex only: low|medium|high), and "fallback" (ordered alternative harnesses).`,
     `3. Ask the user to confirm or adjust the plan. Do NOT emit the handoff marker until the user explicitly approves.`,
-    `4. Once approved, prefer writing the plan JSON to .stampede/plan-<planId>.json in the repository, then emit the marker on one line: ${marker} @.stampede/plan-<planId>.json. The file must be inside the repository or ~/.herdr. Inline markers must fit on one screen (under ~40 lines) and must not contain backslashes because Markdown rendering strips them.`,
+    `4. Once approved, write the plan JSON to .stampede/plan-<planId>.json in the repository. Print the marker with that short repo-relative path on one line as the last line of your reply, then stop: ${marker} @.stampede/plan-<planId>.json. The file must be inside the repository or ~/.herdr. Inline markers must fit on one screen (under ~40 lines) and contain no backslashes (Markdown strips them).`,
     `An optional "isolation" plan field may be "tabs" or "worktrees". Tasks may include optional "model" and "fallback". Plans may set "repo" (absolute path of the git repository the workers should work in); it is required when your folder is not a git repository.`,
     `Format example only: never use planId "${EXAMPLE_PLAN_ID}" or task id "example-task" (Stampede ignores planId ${EXAMPLE_PLAN_ID}):`,
     `${marker} {"planId":"${EXAMPLE_PLAN_ID}","title":"Short summary","approvedByUser":true,"tasks":[{"id":"example-task","title":"Example task","request":"Detailed instructions for the worker","write_scope":["src/foo/**"],"preferred_harness":"${workerKeys[0] ?? leaderKey}"}]}`,
