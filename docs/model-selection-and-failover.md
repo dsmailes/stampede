@@ -162,7 +162,7 @@ The usage-limit detection engine (`herdr-app/mods/stampede/lib/limits.js`) opera
   - **Codex:** `You've hit your usage limit`, `usage limit has been reached`, `Rate limit reached`.
   - **Antigravity / Gemini:** `RESOURCE_EXHAUSTED`, `You have exhausted your capacity`, `quota exceeded`.
 - **False-positive rejection:** Lines containing code constructs (`=`, `(`, `{`, `//`, `#`), quotation marks around the trigger phrases, or diff/editor line gutters (`+`, `-`, `|`, `123 `) are ignored.
-- **Reset time parsing:** Recognizes time formats such as `"resets 3pm"`, `"resets at 15:00"`, `"try again in 2h 13m"`, or timezone-annotated strings (`"reset at 3:30 PM (Europe/London)"`). Unparseable or absent times default to a 60-minute window.
+- **Reset time parsing:** Recognizes time formats such as `"resets 3pm"`, `"resets at 15:00"`, `"try again in 2h 13m"`, and timezone-annotated strings like `"reset at 3:30 PM (Europe/London)"` (a timezone suffix is accepted but ignored, and the time is read as local time). Unparseable or absent times default to a 60-minute window.
 - **Limit Book (`createLimitBook`):** Keeps an in-memory and serialized registry of exhausted harnesses per run, with automatic expiry once reset times pass.
 
 ---
