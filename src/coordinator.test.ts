@@ -1,10 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Store } from "./storage/store.js";
-import { planTask, runTask, statusView, buildPrompt, policyFor } from "./coordinator.js";
+import { planTask, runTask, runTasks, statusView, buildPrompt, policyFor } from "./coordinator.js";
 import { HerdrError, type HerdrAdapter } from "./adapters/herdr.js";
 import type { GitAdapter } from "./adapters/git.js";
 import { classifyScope } from "./adapters/git.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const SHA = "a".repeat(40);
 
@@ -46,12 +49,38 @@ function setup(over?: Parameters<typeof fakes>[0]) {
 
 test("coordinator: plan model fields reach contract and agent start args", async () => {
   let startOptions: Record<string, unknown> | undefined;
-  const store = new Store(":memory:");
+  const dir = mkdtempSync(join(tmpdir(), "stampede-coordinator-"));
+  const path = join(dir, "state.db");
+  let store = new Store(path);
   const f = fakes({ herdr: { startAgent: async (o: Record<string, unknown>) => { startOptions = o; return { status: "started", name: o.name, attempts: [String(o.name)], trustAccepted: true, raw: {} }; } } });
   const c = planTask(store, { request: "work", writeScope: ["src/**"], id: "model-task", harness: "codex", model: "gpt-5", effort: "high", fallback: ["antigravity", "agy"] }, "codex");
   assert.deepEqual(c.fallback_harnesses, ["agy"]);
+  store.close();
+  store = new Store(path);
   await runTask({ store, herdr: f.herdr, git: f.git }, "model-task", { repo: "/repo" });
   assert.deepEqual(startOptions?.agentArgs, ["-m", "gpt-5", "-c", "model_reasoning_effort=high"]);
+  store.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("coordinator: rate-limit requeue prioritizes that task's fallback order", async () => {
+  const store = new Store(":memory:");
+  planTask(store, { request: "work", writeScope: ["src/**"], id: "fallback-task", harness: "claude", model: "sonnet", fallback: ["codex", "agy"] }, "claude");
+  const started: Record<string, unknown>[] = [];
+  let prompted = 0;
+  const f = fakes({ herdr: {
+    startAgent: async (o: Record<string, unknown>) => { started.push(o); return { status: "started", name: String(o.name), attempts: [String(o.name)], trustAccepted: true, raw: {} }; },
+    prompt: async () => { prompted++; if (prompted === 1) throw new Error("usage limit reached"); return { status: "done", interactiveReady: true, name: "n", raw: {} }; },
+  } });
+  await runTasks({ store, herdr: f.herdr, git: f.git }, {
+    repo: "/repo", availableHarnesses: ["claude", "codex", "agy"], preferredHarnesses: ["agy", "codex"],
+    maxConcurrency: 1, maxAttempts: 2,
+  });
+  assert.equal(started.length, 2);
+  assert.deepEqual(started[0]!.agentArgs, ["--model", "sonnet"]);
+  assert.equal(started[1]!.kind, "codex");
+  assert.deepEqual(started[1]!.agentArgs, []);
+  store.close();
 });
 const opts = { repo: "/repo", cleanupOnVerified: true };
 const states = (s: Store) => s.listEvents("t1").map((e) => e.to_state);
