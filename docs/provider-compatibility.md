@@ -23,7 +23,23 @@ Stampede is **harness-agnostic**: `TaskContract.preferred_harness`, the schedule
 2. **Rate-limit & quota respect:**
    - Stampede never fabricates exact subscription usage percentages; capacity is reported qualitatively (`available`, `throttled`, `exhausted`, `unknown`).
    - When a worker outputs a provider rate-limit or usage-limit message (e.g., `429`, `usage limit`, `quota exceeded`, `try again in X minutes`), [`detectRateLimitSignal`](../src/adapters/harnesses.ts) extracts the cooldown duration (or applies exponential backoff) and persists it in SQLite (`harness_state`).
-   - Ready tasks automatically wait or failover to another permitted Herdr harness that satisfies `required_skills` without violating provider limits.
+   - In the Herdr mod, [`detectUsageLimit`](../herdr-app/mods/stampede/lib/limits.js) inspects the visible screen text of worker panes (last ~25 non-empty lines) using native CLI error phrases and extracts reset timestamps.
+   - Ready tasks automatically wait or failover to another permitted Herdr harness without violating provider limits.
+
+## Model Selection & Reasoning Effort Flags
+
+Stampede maps abstract `model` and `effort` task fields to native CLI flags:
+
+| Harness | Normalized Kind | Model Flags | Reasoning Effort Flags | Notes |
+|---|---|---|---|---|
+| **Claude Code** | `claude` | `--model <model>` | N/A | Accepts aliases (`opus`, `sonnet`, `haiku`) or full model identifiers. |
+| **Codex CLI** | `codex` | `-m <model>` | `-c model_reasoning_effort=<effort>` | `effort` must be `low`, `medium`, or `high`. |
+| **Antigravity CLI** | `agy` | `--model <model>` | N/A | `--model` is inserted before `-i` (`--prompt-interactive`). |
+| **Other Harnesses** | Any other kind | None | None | Logs warning; executes with default harness configuration. |
+
+**Model Isolation Rule:** When a task fails over to an alternative harness on usage limits, the fallback harness **never inherits the original model**. Models and reasoning effort flags are stripped (`model: undefined`, `effort: undefined`), allowing the replacement harness to run cleanly on its own default settings.
+
+See [`docs/model-selection-and-failover.md`](model-selection-and-failover.md) for full architectural and operational documentation.
 
 ## Folder-Trust Dialogs & User Config Mutation
 
