@@ -258,7 +258,7 @@ export function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
     `2. Propose a parallel task breakdown where independent tasks have disjoint write_scope globs and assign each task a preferred_harness from [${wList}]. Tasks can optionally specify "model" (e.g. ${modelExamples}), "effort" (codex only: low|medium|high), and "fallback" (ordered alternative harnesses).`,
     `3. Ask the user to confirm or adjust the plan. Do NOT emit the handoff marker until the user explicitly approves.`,
     `4. Once approved, prefer writing the plan JSON to .stampede/plan-<planId>.json in the repository, then emit the marker on one line: ${marker} @.stampede/plan-<planId>.json. The file must be inside the repository or ~/.herdr. Inline markers must fit on one screen (under ~40 lines) and must not contain backslashes because Markdown rendering strips them.`,
-    `An optional "isolation" plan field may be "tabs" or "worktrees". Tasks may include optional "model" and "fallback".`,
+    `An optional "isolation" plan field may be "tabs" or "worktrees". Tasks may include optional "model" and "fallback". Plans may set "repo" (absolute path of the git repository the workers should work in); it is required when your folder is not a git repository.`,
     `Format example only: never use planId "${EXAMPLE_PLAN_ID}" or task id "example-task" (Stampede ignores planId ${EXAMPLE_PLAN_ID}):`,
     `${marker} {"planId":"${EXAMPLE_PLAN_ID}","title":"Short summary","approvedByUser":true,"tasks":[{"id":"example-task","title":"Example task","request":"Detailed instructions for the worker","write_scope":["src/foo/**"],"preferred_harness":"${workerKeys[0] ?? leaderKey}"}]}`,
     ``, `5. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
@@ -373,6 +373,23 @@ export function normalizeTask(raw, defaultHarness = "claude", index = 0) {
   };
 }
 
+export const MAX_PLAN_REPO_LENGTH = 1024;
+
+/**
+ * The plan-level "repo" field: { ok: true, repo } (repo undefined when absent) or { ok: false, error }.
+ * Must be an absolute POSIX path with no ".." segments, at most 1024 chars; trailing slashes are stripped.
+ */
+export function normalizePlanRepo(value) {
+  if (value === undefined || value === null) return { ok: true, repo: undefined };
+  if (typeof value !== "string") return { ok: false, error: `repo must be a string (absolute path of a git repository).` };
+  if (!value.trim()) return { ok: false, error: `repo must not be empty or whitespace.` };
+  if (value.length > MAX_PLAN_REPO_LENGTH) return { ok: false, error: `repo must be at most ${MAX_PLAN_REPO_LENGTH} characters.` };
+  if (!value.startsWith("/")) return { ok: false, error: `repo "${value}" must be an absolute path.` };
+  if (value.split("/").includes("..")) return { ok: false, error: `repo "${value}" must not contain ".." segments.` };
+  const repo = value.replace(/\/+$/, "") || "/";
+  return { ok: true, repo };
+}
+
 export function validatePlan(payload, defaultHarness = "claude") {
   if (!payload || typeof payload !== "object") {
     return { ok: false, error: "Payload must be a JSON object." };
@@ -401,8 +418,12 @@ export function validatePlan(payload, defaultHarness = "claude") {
     }
   }
 
+  const repoCheck = normalizePlanRepo(payload.repo);
+  if (!repoCheck.ok) return { ok: false, error: repoCheck.error };
+
   const title = typeof payload.title === "string" && payload.title.trim() ? payload.title.trim() : "Stampede Plan";
-  return { ok: true, plan: { ...payload, title, tasks } };
+  const { repo: _repo, ...rest } = payload;
+  return { ok: true, plan: { ...rest, title, tasks, ...(repoCheck.repo ? { repo: repoCheck.repo } : {}) } };
 }
 
 export const validateLeaderPlan = validatePlan;
