@@ -6,6 +6,12 @@ import { mkdtemp, mkdir, writeFile, realpath } from "node:fs/promises";
 import {
   extractPlanMarker,
   resolvePlanFile,
+  cleanPlanRef,
+  markerIdentity,
+  findDispatchedMarker,
+  addDispatchedMarkers,
+  MAX_DISPATCHED_MARKERS,
+  planRefBases,
   resolveIsolation,
   findScopeOverlaps,
   buildLeaderPrompt,
@@ -389,4 +395,71 @@ test("validatePlan rejects invalid plan repo values", () => {
 test("Leader prompt mentions the plan repo field", () => {
   const prompt = buildLeaderPrompt("claude", ["codex"], marker, "");
   assert.match(prompt, /"repo" \(absolute path of the git repository the workers should work in\); it is required when your folder is not a git repository/);
+});
+
+test("markerIdentity: file markers use the cleaned first-line ref, inline ones a stable hash", () => {
+  assert.equal(markerIdentity({ status: "file", ref: "`.herdr/7d.json`.", refs: [".herdr/7d.jsonX", ".herdr/7d.json"] }), "file:.herdr/7d.json");
+  assert.equal(markerIdentity({ status: "file", ref: ".stampede/plan-<planId>.json" }), null);
+  const a = markerIdentity({ status: "ok", plan: { planId: "p1", tasks: [{ request: "a  b" }] } });
+  const b = markerIdentity({ status: "ok", plan: { planId: "p1", tasks: [{ request: "a  b" }] } });
+  const c = markerIdentity({ status: "ok", plan: { planId: "p2", tasks: [] } });
+  assert.match(a, /^inline:[0-9a-f]{8}$/);
+  assert.equal(a, b);
+  assert.notEqual(a, c);
+  for (const found of [null, { status: "none" }, { status: "unreadable", snippet: "{" }]) assert.equal(markerIdentity(found), null);
+  assert.equal(cleanPlanRef("'a.json',"), "a.json");
+});
+
+test("dispatchedMarkers: add dedupes, keeps the last 50, and finds by id", () => {
+  let list = addDispatchedMarkers(undefined, ["file:a", "file:a", null, "file:b"], "p1", 5);
+  assert.deepEqual(list, [{ id: "file:a", planId: "p1", at: 5 }, { id: "file:b", planId: "p1", at: 5 }]);
+  list = addDispatchedMarkers(list, ["file:a"], "p2", 6);
+  assert.equal(list.length, 2);
+  assert.equal(findDispatchedMarker(list, "file:b").planId, "p1");
+  assert.equal(findDispatchedMarker(list, "file:c"), null);
+  assert.equal(findDispatchedMarker(list, null), null);
+  for (let i = 0; i < 60; i++) list = addDispatchedMarkers(list, [`inline:${i}`], `p${i}`, i);
+  assert.equal(list.length, MAX_DISPATCHED_MARKERS);
+  assert.equal(list.at(-1).id, "inline:59");
+  assert.equal(findDispatchedMarker(list, "file:a"), null);
+});
+
+test("planRefBases: Leader folder first, home only for ~/.herdr, then the run repo", () => {
+  // Ghostwriter case: Leader in ~, plan switched run.repo to another repo.
+  assert.deepEqual(planRefBases({ ref: ".herdr/7d.json", leaderCwd: "/Users/x", runRepo: "/repo", userHome: "/Users/x/" }), [
+    { repo: "/Users/x", onlyHerdr: true },
+    { repo: "/repo", onlyHerdr: false },
+  ]);
+  // Absolute path: same bases; resolvePlanFile applies each base's rules.
+  assert.deepEqual(planRefBases({ ref: "/Users/x/.herdr/a.json", leaderCwd: "/Users/x", runRepo: "/repo", userHome: "/Users/x" }), [
+    { repo: "/Users/x", onlyHerdr: true },
+    { repo: "/repo", onlyHerdr: false },
+  ]);
+  // Leader inside a repo (a subfolder): that folder first, no herdr-only restriction.
+  assert.deepEqual(planRefBases({ ref: "plan.json", leaderCwd: "/repo/sub/", runRepo: "/repo", userHome: "/Users/x" }), [
+    { repo: "/repo/sub", onlyHerdr: false },
+    { repo: "/repo", onlyHerdr: false },
+  ]);
+  // Leader in the repo itself: one base.
+  assert.deepEqual(planRefBases({ ref: "p.json", leaderCwd: "/repo", runRepo: "/repo", userHome: "/Users/x" }), [{ repo: "/repo", onlyHerdr: false }]);
+  // Missing cwd: only the run repo.
+  assert.deepEqual(planRefBases({ ref: "p.json", leaderCwd: null, runRepo: "/repo", userHome: "/Users/x" }), [{ repo: "/repo", onlyHerdr: false }]);
+  // A Leader at "/" (above home) is treated like home.
+  assert.deepEqual(planRefBases({ ref: "p.json", leaderCwd: "/", runRepo: "/repo", userHome: "/Users/x" })[0], { repo: "/", onlyHerdr: true });
+});
+
+test("resolvePlanFile with onlyHerdr: a home base serves ~/.herdr files only", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "stampede-home-"));
+  const home = path.join(root, "home"), herdr = path.join(home, ".herdr");
+  await mkdir(herdr, { recursive: true });
+  const plan = JSON.stringify({ planId: "p7", approvedByUser: true, tasks: [{ request: "x" }] });
+  await writeFile(path.join(herdr, "7d.json"), plan);
+  await writeFile(path.join(home, "loose.json"), plan);
+  const fs = await import("node:fs/promises");
+  const context = { repo: home, home, onlyHerdr: true, readFile: fs.readFile, realpath };
+  const ok = await resolvePlanFile(".herdr/7d.json", context);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.plan.planId, "p7");
+  assert.equal((await resolvePlanFile("loose.json", context)).ok, false);
+  assert.equal((await resolvePlanFile("loose.json", { ...context, onlyHerdr: false })).ok, true);
 });

@@ -40,6 +40,11 @@ import {
   normalizeHarnessKind,
   isValidModelName,
   normalizePlanRepo,
+  cleanPlanRef,
+  markerIdentity,
+  findDispatchedMarker,
+  addDispatchedMarkers,
+  planRefBases,
 } from "./lib/plan.js";
 import { resolveWorkerRepo, isHomeFolder } from "./lib/worker-folder.js";
 import {
@@ -68,6 +73,10 @@ const IO_TIMEOUT_MS = 20000;
 const GUARD_STALE_MS = 60000;
 /** pollRun records why it skipped a read at most this often, so the store is not rewritten every tick. */
 const SKIP_RECORD_MS = 10000;
+/** How long the Leader terminal's live folder is reused before asking again. */
+const LEADER_CWD_CACHE_MS = 30000;
+/** Setup-dialog button that reopens or focuses the current space's run dashboard. */
+const SHOW_DASHBOARD_LABEL = "Show dashboard";
 
 /**
  * Rejects with a clear message when `promise` has not settled after `ms` (the mod runtime has no
@@ -93,16 +102,6 @@ function isReservedExample(plan, planId) {
 }
 
 /**
- * Normalize a file-handoff ref from the screen. Returns null for the prompt's own placeholder
- * (`@.stampede/plan-<planId>.json`), which is echoed in the Leader tab.
- */
-function cleanPlanRef(ref) {
-  const r = String(ref ?? "").replace(/^[`'"]+/, "").replace(/[`'".,;:)\]]+$/, "");
-  if (!r || /[<>]/.test(r)) return null;
-  return r;
-}
-
-/**
  * What the run remembers of a marker it has seen but not dispatched (pendingMarker), so it can retry it
  * after the marker scrolls off a working Leader's screen. File markers keep their ref candidates;
  * inline ones keep the plan text. `key` identifies the marker.
@@ -116,6 +115,18 @@ function pendingMemo(found) {
   }
   const text = found.status === "ok" ? JSON.stringify(found.plan) : found.status === "unreadable" ? String(found.snippet ?? "") : "";
   return text ? { text, key: markerKey(text) } : null;
+}
+
+/** markerIdentity of a remembered pendingMarker (see pendingMemo). */
+function memoIdentity(memo) {
+  if (!memo) return null;
+  if (memo.ref) return markerIdentity({ status: "file", ref: memo.ref });
+  if (!memo.text) return null;
+  try {
+    return markerIdentity({ status: "ok", plan: JSON.parse(memo.text) });
+  } catch {
+    return null;
+  }
 }
 
 /** Step 7: told to a Leader whose folder is not a git repo, so its plans set "repo". */
@@ -383,6 +394,7 @@ export default class StampedeMod extends View {
     this.reading = new Map();
     this.planFileCache = {}; // `${runId}:${ref}` -> { at, result }
     this.remoteHomes = {}; // machine -> home folder on that machine
+    this.leaderCwds = {}; // runId -> { at, terminal, cwd } (the Leader terminal's live folder)
     // Start/adopt waiting on the "Replace the run in this space?" confirm.
     this.pendingStart = null; // { kind: "start" | "adopt", run, conflict, ... }
     this.handle = cx.focus_handle();
@@ -749,6 +761,53 @@ export default class StampedeMod extends View {
     cx.notify();
   }
 
+  /** The live run (planning/running) of the space the setup dialog acts on, or null. */
+  liveRunHere() {
+    const space = this.currentSpace();
+    const r = space ? runForSpace(store, space.id) : null;
+    return r && isLivePhase(r.phase) ? r : null;
+  }
+
+  /**
+   * "Show dashboard": focuses the open dashboard of this space's live run, else opens one right of
+   * the Leader's pane (a new tab in that space when the Leader pane is gone), then closes the dialog.
+   * panes() names a mod pane's mod but not its props, so an open dashboard is recognised as a
+   * stampede mod pane in the run's space, preferring the Leader's tab.
+   */
+  showDashboard(cx) {
+    const r = this.liveRunHere();
+    if (!r) {
+      this.error = "No live Stampede run in this space.";
+      cx.notify();
+      return;
+    }
+    const allPanes = panes();
+    const space = spaces().find((s) => s.id === r.spaceId);
+    const tabIds = new Set((space?.tabs ?? []).map((t) => t.id));
+    const leaderTerm = this.leaderTerminalOf(r);
+    const leaderPane = leaderTerm ? allPanes.find((p) => p.terminal === leaderTerm) : null;
+    const dashboards = allPanes.filter((p) => !p.terminal && p.mod === "stampede" && tabIds.has(p.tab));
+    const existing = dashboards.find((p) => leaderPane && p.tab === leaderPane.tab) ?? dashboards[0] ?? null;
+    const dashProps = { mode: "dashboard", runId: r.id };
+    try {
+      if (existing) {
+        run("tab.select", { id: existing.tab });
+        run("pane.focus", { pane: existing.pane });
+      } else if (leaderPane) {
+        run("pane.split", { direction: "right", pane: leaderPane.pane, mod: "stampede", props: dashProps });
+      } else {
+        run("tab.new", { name: "Stampede", space: r.spaceId ?? undefined, mod: "stampede", props: dashProps });
+      }
+    } catch (e) {
+      this.error = `Could not show the dashboard: ${String(e?.message ?? e)}`;
+      cx.notify();
+      return;
+    }
+    // Same order as launchStampede: open the pane first, then close the dialog overlay.
+    if (props()?.overlay) closeOverlay(props().overlay);
+    cx.notify();
+  }
+
   /** Adopt current pane as Leader: bind a run to the focused agent terminal; no new tab. */
   adoptCurrentPane(cx, { replace = false, pending = null } = {}) {
     if (this.busy) return;
@@ -1003,7 +1062,11 @@ export default class StampedeMod extends View {
         const fresh = getRun(store, runId);
         if (!fresh || !isLivePhase(fresh.phase)) return;
         const next = recordRead(fresh, { at: Date.now(), lines: lineCount, markerStatus: outcome.status });
-        next.lastRead = { ...next.lastRead, complete };
+        next.lastRead = { ...next.lastRead, complete, ...(outcome.status === "dispatched" && outcome.planId ? { markerPlanId: outcome.planId } : {}) };
+        // Runs dispatched before markers were remembered learn the marker on first sight (migration).
+        if (outcome.rememberMarkers?.length) {
+          next.dispatchedMarkers = addDispatchedMarkers(fresh.dispatchedMarkers, outcome.rememberMarkers, outcome.planId);
+        }
         if (outcome.pendingMarker !== undefined) next.pendingMarker = outcome.pendingMarker;
         // A worker-repo refusal (set by dispatchWorkers) stays while the Leader still shows that plan.
         const repoIssue = fresh.markerIssue?.kind === "repo" && outcome.plan && fresh.markerIssue.planId === outcome.planId ? fresh.markerIssue : null;
@@ -1029,7 +1092,7 @@ export default class StampedeMod extends View {
       }
       if (dispatch) {
         try {
-          await this.dispatchWorkers(runId, dispatch.plan, dispatch.planId, cx);
+          await this.dispatchWorkers(runId, dispatch.plan, dispatch.planId, cx, dispatch.markerIds ?? []);
         } catch (e) {
           warn(`dispatch for run ${runId} failed:`, String(e));
         }
@@ -1056,6 +1119,9 @@ export default class StampedeMod extends View {
         return { ...onScreen.outcome, pendingMarker: this.pendingAfter(memo ? { ...memo, firstSeen: keep } : null, onScreen.outcome, leaderBusy) };
       }
       if (pending && onScreen.memo?.key === pending.key) return { ...onScreen.outcome, pendingMarker: null };
+      if (pending && onScreen.outcome.status === "dispatched" && memoIdentity(pending) === markerIdentity(found)) {
+        return { ...onScreen.outcome, pendingMarker: null };
+      }
     }
     if (!pending) return onScreen ? onScreen.outcome : { status: "none" };
     // No new marker on screen: retry the remembered one.
@@ -1083,8 +1149,14 @@ export default class StampedeMod extends View {
    * is nothing left to do for this marker (placeholder, reserved example, already dispatched).
    */
   async interpretMarker(r, found, leaderBusy, cx) {
+    // A marker that already launched workers is recognised before any plan file is read.
+    const identity = markerIdentity(found);
+    const known = findDispatchedMarker(r.dispatchedMarkers, identity);
+    if (known) return { status: "dispatched", planId: known.planId ?? null, settled: true };
     let plan = null;
     let source = "inline";
+    // Identities this marker is known by once dispatched: the first-line ref and the winning candidate.
+    const markerIds = identity ? [identity] : [];
     if (found.status === "file") {
       const refs = [...new Set((Array.isArray(found.refs) && found.refs.length ? found.refs : [found.ref]).map(cleanPlanRef).filter(Boolean))];
       if (!cleanPlanRef(found.ref) || !refs.length) return { status: "none", settled: true };
@@ -1094,6 +1166,8 @@ export default class StampedeMod extends View {
         if (resolved.ok) {
           plan = resolved.plan;
           source = `@${ref}`;
+          const candidateId = markerIdentity({ status: "file", ref });
+          if (candidateId && !markerIds.includes(candidateId)) markerIds.push(candidateId);
           break;
         }
         firstError ??= `@${ref}: ${resolved.error}`;
@@ -1139,33 +1213,84 @@ export default class StampedeMod extends View {
       plan = rest;
     }
     const dispatchedIds = Array.isArray(r.dispatchedPlanIds) ? r.dispatchedPlanIds : [];
-    if (dispatchedIds.includes(planId)) return { status: found.status, settled: true };
-    return { status: found.status, plan, planId };
+    // Dispatched before this marker was remembered: remember it now so later polls skip the read.
+    if (dispatchedIds.includes(planId)) return { status: "dispatched", planId, settled: true, rememberMarkers: markerIds };
+    return { status: found.status, plan, planId, markerIds };
   }
 
-  /** resolvePlanFile with readFile/realpath built on the run's machine (cached briefly). */
+  /**
+   * The Leader terminal's live folder (panes() cwd, else `hc get --json`), cached per run for
+   * LEADER_CWD_CACHE_MS. null when unknown; callers then fall back to the run's repo.
+   */
+  async leaderCwdOf(r, cx) {
+    const terminal = this.leaderTerminalOf(r);
+    if (!terminal) return null;
+    const cached = this.leaderCwds[r.id];
+    if (cached && cached.terminal === terminal && Date.now() - cached.at < LEADER_CWD_CACHE_MS) return cached.cwd;
+    let cwd = panes().find((p) => p.terminal === terminal)?.cwd ?? null;
+    if (!cwd) {
+      try {
+        const res = await withTimeout(cx, hc(["get", terminal, "--json"]), `hc get of the Leader (${terminal})`);
+        if (res.code === 0) {
+          const info = JSON.parse(res.stdout ?? "");
+          cwd = typeof info?.cwd === "string" && info.cwd.trim() ? info.cwd.trim() : null;
+        }
+      } catch (e) {
+        warn(`finding the Leader folder of run ${r.id} failed:`, String(e?.message ?? e));
+      }
+    }
+    this.leaderCwds[r.id] = { at: Date.now(), terminal, cwd };
+    return cwd;
+  }
+
+  /**
+   * resolvePlanFile with readFile/realpath built on the run's machine (cached briefly). A relative
+   * ref is tried against the Leader's live folder first, then the run's repo (planRefBases).
+   */
   async resolvePlanRef(r, ref, cx) {
-    const key = `${r.id}:${ref}`;
+    const on = r.machine ?? null;
+    let userHome, leaderCwd;
+    try {
+      userHome = await this.homeOn(on, cx);
+      leaderCwd = await this.leaderCwdOf(r, cx);
+    } catch (e) {
+      return { ok: false, error: String(e?.message ?? e) };
+    }
+    const bases = planRefBases({ ref, leaderCwd, runRepo: r.repo, userHome });
+    if (!bases.length) return { ok: false, error: "No folder to resolve the plan path against" };
+    let first = null;
+    for (const base of bases) {
+      const result = await this.resolvePlanRefIn(r, ref, base, userHome, cx);
+      if (result.ok) return result;
+      first ??= result;
+    }
+    return first;
+  }
+
+  /** resolvePlanRef against one `{ repo, onlyHerdr }` base. */
+  async resolvePlanRefIn(r, ref, base, userHome, cx) {
+    const key = `${r.id}:${base.repo}:${base.onlyHerdr ? "h" : "r"}:${ref}`;
     const cached = this.planFileCache[key];
     if (cached && Date.now() - cached.at < PLAN_FILE_CACHE_MS) return cached.result;
     const on = r.machine ?? null;
+    const cwd = base.repo;
     let result;
     try {
-      const userHome = await this.homeOn(on, cx);
       const herdrDir = `${userHome.replace(/\/+$/, "")}/.herdr`;
       result = await resolvePlanFile(ref, {
-        repo: r.repo,
+        repo: base.repo,
+        onlyHerdr: base.onlyHerdr,
         home: userHome,
         readFile: async (path) => {
           // Only ever read a regular file: a directory (a wrapped path cut at a "/") or a missing path is an error.
-          const isFile = await withTimeout(cx, exec("test", ["-f", path], { cwd: r.repo, on, timeout: IO_TIMEOUT_MS }), `checking ${path}`);
+          const isFile = await withTimeout(cx, exec("test", ["-f", path], { cwd, on, timeout: IO_TIMEOUT_MS }), `checking ${path}`);
           if (isFile.code !== 0) throw new Error(`Plan path is not a regular file: ${path}`);
           const text = await withTimeout(cx, readTextFile(path, { on }), `reading ${path}`);
           if (text == null) throw new Error(`Plan file not found: ${path}`);
           return text;
         },
         realpath: async (path) => {
-          const res = await withTimeout(cx, exec("realpath", [path], { cwd: r.repo, on, timeout: IO_TIMEOUT_MS }), `realpath ${path}`);
+          const res = await withTimeout(cx, exec("realpath", [path], { cwd, on, timeout: IO_TIMEOUT_MS }), `realpath ${path}`);
           if (res.code === 0 && res.stdout.trim()) return res.stdout.trim();
           // A missing ~/.herdr only means nothing is allowed there; it must not fail repo files.
           if (path === herdrDir) return herdrDir;
@@ -1189,7 +1314,7 @@ export default class StampedeMod extends View {
     return h;
   }
 
-  async dispatchWorkers(runId, plan, planId, cx) {
+  async dispatchWorkers(runId, plan, planId, cx, markerIds = []) {
     if (this.dispatching.has(runId)) return;
     const current = getRun(store, runId);
     if (!current || !isLivePhase(current.phase)) return;
@@ -1224,7 +1349,7 @@ export default class StampedeMod extends View {
       const latestIds = Array.isArray(latestBefore.dispatchedPlanIds) ? latestBefore.dispatchedPlanIds : [];
       if (latestIds.includes(planId)) return;
       const current2 = place.source === "plan" ? { ...latestBefore, repo: place.repo, repoName: place.repoName } : latestBefore;
-      return await this.dispatchResolved(runId, current2, plan, planId, latestIds, cx);
+      return await this.dispatchResolved(runId, current2, plan, planId, latestIds, cx, markerIds);
     } finally {
       this.releaseGuard(this.dispatching, runId, since);
     }
@@ -1280,7 +1405,7 @@ export default class StampedeMod extends View {
   }
 
   /** Dispatch body; `this.dispatching` already holds runId and dispatchWorkers releases it. */
-  async dispatchResolved(runId, current, plan, planId, dispatchedIds, cx) {
+  async dispatchResolved(runId, current, plan, planId, dispatchedIds, cx, markerIds = []) {
     // Isolation comes from the plan field or the run, never from the request wording.
     const isolation = resolveIsolation(current, plan);
     const wantsSameCheckout = isolation === "tabs";
@@ -1307,6 +1432,7 @@ export default class StampedeMod extends View {
       ...current,
       dispatched: true,
       dispatchedPlanIds: [...dispatchedIds, planId],
+      dispatchedMarkers: addDispatchedMarkers(current.dispatchedMarkers, markerIds, planId),
       lastPlanSignature: planId,
       round,
       phase: "running",
@@ -2089,9 +2215,13 @@ export default class StampedeMod extends View {
     const leaderTerm = isLivePhase(activeRun.phase) ? this.leaderTerminalOf(activeRun) : (activeRun.leaderTerminal ?? null);
     const spaceName = spaces().find((s) => s.id === activeRun.spaceId)?.name ?? activeRun.spaceId ?? "?";
     const lastRead = activeRun.lastRead;
-    const readText = lastRead?.at
-      ? `last read ${ago(lastRead.at)} (${lastRead.lines ?? 0} lines${lastRead.markerStatus && lastRead.markerStatus !== "none" ? `, marker ${lastRead.markerStatus}` : ""})`
-      : "not read yet";
+    const markerText =
+      lastRead?.markerStatus === "dispatched"
+        ? `, marker launched${lastRead.markerPlanId ? ` (${lastRead.markerPlanId})` : ""}`
+        : lastRead?.markerStatus && lastRead.markerStatus !== "none"
+          ? `, marker ${lastRead.markerStatus}`
+          : "";
+    const readText = lastRead?.at ? `last read ${ago(lastRead.at)} (${lastRead.lines ?? 0} lines${markerText})` : "not read yet";
     const readNotes = [
       lastRead?.at && lastRead.complete === false ? "screen only, Leader working" : null,
       lastRead?.skipped ? `waiting: ${lastRead.skipped}` : null,
@@ -2568,6 +2698,7 @@ export default class StampedeMod extends View {
     const installed = this.agents.filter((a) => a.installed);
     const uninstalled = this.agents.filter((a) => !a.installed).slice(0, 4);
     const shownAgents = [...installed, ...uninstalled];
+    const liveRun = this.liveRunHere();
 
     return v_flex()
       .id("stampede-root")
@@ -2626,6 +2757,39 @@ export default class StampedeMod extends View {
                 .child("Esc"),
             ),
           ),
+      )
+      .when(Boolean(liveRun), (el) =>
+        el.child(
+          h_flex()
+            .px(10)
+            .py(7)
+            .gap(8)
+            .rounded(7)
+            .bg(t.raised)
+            .items_center()
+            .justify_between()
+            .child(
+              div()
+                .text_size(12)
+                .text_color(t.foreground)
+                .truncate()
+                .child(`Live run ${liveRun?.id ?? ""} (${liveRun?.phase ?? ""}) in this space`),
+            )
+            .child(
+              div()
+                .id("stampede-show-dashboard")
+                .px(10)
+                .py(4)
+                .rounded(5)
+                .bg(t.accent)
+                .text_size(11.5)
+                .font_semibold()
+                .text_color(t.accent_foreground)
+                .cursor_pointer()
+                .on_click((_e, cx) => this.showDashboard(cx))
+                .child(SHOW_DASHBOARD_LABEL),
+            ),
+        ),
       )
       .child(
         h_flex()
