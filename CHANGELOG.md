@@ -4,13 +4,6 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ## [Unreleased]
 
-### Round 11 (pending merge)
-
-### Changed
-
-- Open worktree workers as tabs in the Leader's space by default, with an optional `workerPlacement: "spaces"` setting to give each worktree its own space; relaunch preserves the task's placement.
-- Apply Codex reasoning effort when configured without a model.
-
 ### Added
 
 - Recognize already-dispatched plan markers before reading their files and show the "marker launched" status.
@@ -25,6 +18,7 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ### Changed
 
+- Open worktree workers as tabs in the Leader's space by default, with an optional `workerPlacement: "spaces"` setting to give each worktree its own space; relaunch preserves the task's placement.
 - Resolve relative `@path` markers from the Leader's folder before the run's repository.
 - Capture a plan file when its marker is first seen; a file edited afterwards is refused until the marker is printed again.
 - The dashboard header names the worker a pending plan is waiting for and since when.
@@ -36,6 +30,7 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ### Fixed
 
+- Apply Codex reasoning effort when a task sets `effort` without a `model` (it was dropped).
 - A pending plan marker that could not be read is no longer dropped silently; the dashboard issue stays until a new marker appears or a plan launches.
 - A worker whose terminal is gone no longer counts as running and blocks the next plan.
 - Resolve the Leader's working folder correctly when starting or adopting a run.
