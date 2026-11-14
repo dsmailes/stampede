@@ -4,6 +4,10 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ## [Unreleased]
 
+### Fixed
+
+- Record each worker's terminal, tab and space after launch (and repair runs that lost them), so live workers no longer show as gone, offer Relaunch, or stop holding the next plan.
+
 ## [0.2.0] - 2026-11-14
 
 ### Added
