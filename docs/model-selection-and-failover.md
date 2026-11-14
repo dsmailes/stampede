@@ -8,13 +8,40 @@ This document describes model selection, reasoning effort configuration, usage-l
 
 Stampede's Leader–Worker coordination protocol allows each task in a plan to specify an optional target model, reasoning effort, and fallback harness order.
 
-### Field Definitions
+### Top-Level Plan Fields
 
 | Field | Type | Description | Validation Rules |
 |---|---|---|---|
+| `planId` | `string` (required) | Unique identifier for the plan run (e.g. `"round-1"`, `"round-2"`). | Must not be the reserved identifier `"EXAMPLE"`. |
+| `title` | `string` (optional) | Human-readable title describing the plan or round. | Trimmed string. |
+| `approvedByUser` | `boolean` (required) | Indicates user approval to dispatch tasks. | Must be `true` for Stampede to dispatch. |
+| `repo` | `string` (optional) | Absolute path to the git repository for worker execution. | Must be an absolute POSIX path pointing to a valid git repository (never `~`). Required when Leader is outside a git repository. |
+| `base` | `string` (optional) | Local git branch that worker worktrees branch from instead of checked-out HEAD. | Must be a valid local git branch (`git rev-parse --verify refs/heads/<base>`). Uncommitted work in the main checkout is not visible to workers. |
+| `isolation` | `string` (optional) | Task isolation mode: `"worktrees"` (default) or `"tabs"`. | When omitted, defaults to `"worktrees"`. Overrides setup dialog selection. |
+| `concurrent` | `boolean` (optional) | When `true`, permits dispatching while workers from prior rounds are still running. | Requires `"worktrees"` isolation and disjoint `write_scope` globs against all still-running tasks. Defaults to `false`. |
+
+### Per-Task Contract Fields
+
+| Field | Type | Description | Validation Rules |
+|---|---|---|---|
+| `id` | `string` (required) | Unique task identifier within the plan. | Non-empty string. |
+| `title` | `string` (optional) | Human-readable task title. | Descriptive string. |
+| `request` | `string` (required) | Actionable instructions and requirements for the worker agent. | Non-empty string. |
+| `write_scope` | `string[]` (required) | Glob patterns restricting the files the worker is permitted to edit. | Must be disjoint across concurrently executing tasks. |
+| `depends_on` | `string[]` (optional) | Task IDs that must complete before this task can start. | Directed acyclic graph dependencies. |
+| `preferred_harness` | `string` (required) | Target agent harness kind (e.g. `claude`, `codex`, `agy`). | Normalized harness kind. |
 | `model` | `string` (optional) | Model ID or alias for the task's assigned harness (e.g. `sonnet`, `opus`, `haiku`, `gpt-5-codex`, `gpt-5`). | Trimmed; must match `/^[A-Za-z0-9._:\/-]{1,80}$/` (1–80 chars, alphanumeric plus `._:/-`, no whitespace or shell metacharacters). When omitted or empty, the harness default (or run-level default) applies. Invalid values trigger validation errors. |
 | `effort` | `string` (optional) | Reasoning effort level for reasoning-capable harnesses (specifically **Codex**). | Must be one of `"low"`, `"medium"`, or `"high"`. Ignored (not an error) for other harnesses. |
 | `fallback` / `fallback_harnesses` | `string[]` (optional) | Ordered list of alternative harness names to execute this task if the preferred harness hits a quota or usage limit. | Normalized via harness aliases (`antigravity` → `agy`). Duplicates and the task's own `preferred_harness` are automatically stripped. |
+
+### Plan File Snapshots & Immutability
+
+When a plan is provided via file reference (`@path`):
+- **Content hashing:** Stampede captures a content hash (FNV-1a) when the marker is first seen.
+- **Integrity verification:** At dispatch time, the file is re-read and its hash is verified.
+- **Modification refusal:** If the file was edited after the marker was posted, dispatch is refused with an issue: `Plan file changed after the marker was posted; print the marker again`, and the pending marker is cleared.
+- **Re-emission:** Emitting the marker again captures the new content hash and enables dispatch.
+- **Inline markers:** Single-line inline markers are inherently immutable.
 
 ### Complete Plan Marker Examples
 
@@ -39,6 +66,8 @@ Because markdown rendering or terminal line-wrapping can distort large JSON payl
   "title": "User Authentication & Dashboard",
   "approvedByUser": true,
   "isolation": "worktrees",
+  "base": "main",
+  "concurrent": true,
   "tasks": [
     {
       "id": "auth-api",
@@ -159,12 +188,30 @@ The Stampede Herdr GPUI mod (`herdr-app/mods/stampede/main.js`, opened with `Cmd
    - If the Leader agent terminal hits a usage limit, the dashboard displays a prominent red banner: `Leader hit usage limit, resets HH:MM` and emits a notification.
    - **The Leader is never switched automatically.** Because the Leader holds the active project discussion, requirement clarifications, and task DAG context, automatic replacement could corrupt the planning state.
 
-5. **Dashboard Header Status Labels:**
+5. **Task Relaunch Action ("Relaunch"):**
+   - On any task row whose status is failed or blocked, or whose worker terminal is no longer open or alive (e.g. killed, closed, or exited due to errors like macOS EPERM), the dashboard displays a **Relaunch** button.
+   - Clicking **Relaunch**:
+     - Opens a fresh worker terminal for that task with the original (or current failover) harness, model, and reasoning effort.
+     - Reuses the existing worktree and branch if still present (or recreates the worktree from the task branch).
+     - Supplies the original task request plus a resumption instruction: `"This is a relaunch of task <id>; check git status and the branch log before starting."`
+     - Updates the task row (new terminal, increments `relaunchCount`, and records `relaunchedAt`).
+     - A task whose terminal still exists and is working cannot be relaunched.
+
+6. **Dashboard Header Status Labels:**
    The coordinator header displays live monitoring status after the "last read" timestamp:
    - `"screen only, Leader working"`: Herdr is reading visible screen output while the Leader is active.
-   - `"waiting: <reason>"`: Polling is temporarily waiting on active operations (e.g. `waiting: worker running` or `waiting: dispatching`).
+   - `"waiting: <reason>"`: Polling is temporarily waiting on active operations:
+     - `"waiting: <task> working since HH:MM"` (or `<task> +N`): Held by active workers from a previous round. Dead terminals or agents not in "working" status do not count as running.
+     - `"waiting: write scope overlaps <task>"`: A plan with `"concurrent": true` is held because its task write scope overlaps a still-running task.
+     - `"waiting: concurrent needs worktrees"`: A plan with `"concurrent": true` requires `"worktrees"` isolation mode.
+     - `"waiting: dispatching"`: A dispatch operation is currently in progress.
    - `"marker pending"`: A valid plan marker has been identified on screen and queued for dispatch.
    - `"marker launched (<planId>)"`: The marker matches a previously dispatched plan `<planId>`. Dispatched marker identities are tracked before file reads, preventing redundant parsing or spurious "unreadable" warnings.
+
+7. **Persistent Marker Issues Banner:**
+   - If a marker is unreadable, points to a changed plan file, has an invalid repo or base branch, or is dropped for any other reason, Stampede records the issue in `run.markerIssue`.
+   - The issue banner **stays visible** on the dashboard even when the marker line scrolls off the visible Leader terminal screen during subsequent polling reads.
+   - The issue persists until a different marker is posted or a dispatch succeeds, ensuring issues are never silently lost. Desktop notifications continue to fire once per issue key.
 
 ---
 
