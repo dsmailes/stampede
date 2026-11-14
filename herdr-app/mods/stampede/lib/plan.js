@@ -697,3 +697,67 @@ export function argvForTask(agentObj, task) {
   }
   return base;
 }
+
+/**
+ * A folder path in a comparable form: no trailing or doubled slashes, "." and ".." segments
+ * resolved, and macOS's /private/{var,tmp,etc} links folded onto their short forms. `realpath`
+ * (optional, sync, may throw) is tried first so callers can resolve symlinks.
+ */
+export function comparableFolder(folder, realpath = null) {
+  if (typeof folder !== "string" || !folder.trim()) return null;
+  let p = folder.trim();
+  if (typeof realpath === "function") {
+    try {
+      const real = realpath(p);
+      if (typeof real === "string" && real) p = real;
+    } catch {
+      // Keep the given form.
+    }
+  }
+  const absolute = p.startsWith("/");
+  const parts = [];
+  for (const seg of p.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") { if (parts.length) parts.pop(); continue; }
+    parts.push(seg);
+  }
+  let out = (absolute ? "/" : "") + parts.join("/");
+  out = out.replace(/^\/private(?=\/(?:var|tmp|etc)(?:\/|$))/, "");
+  return out || (absolute ? "/" : ".");
+}
+
+function folderMatches(cwd, folder, realpath) {
+  const a = comparableFolder(cwd, realpath);
+  const b = comparableFolder(folder, realpath);
+  if (!a || !b) return false;
+  return a === b || a.startsWith(b === "/" ? "/" : `${b}/`);
+}
+
+const ENDED_TERMINAL_STATES = new Set(["finished", "dead", "killed", "exited"]);
+
+/**
+ * Finds the worker terminal a tab.new / space.new just opened when the call did not report ids.
+ * `spaces`: spaces() (with tabs). `terminals`: [{ terminal | address, tab, cwd, state? }] (panes()
+ * joined with terminals()). Matches a tab named `tabName` (in `spaceId` when given; `tabId` when
+ * known) holding a live terminal whose folder is `folder` (or inside it), skipping `claimed`
+ * terminals. Returns { terminal, tabId, spaceId } or null.
+ */
+export function matchLaunchedWorker({ spaces = [], terminals = [], tabName, folder, spaceId = null, tabId = null, claimed = [], realpath = null } = {}) {
+  if (typeof tabName !== "string" || !tabName || typeof folder !== "string" || !folder.trim()) return null;
+  const taken = claimed instanceof Set ? claimed : new Set((claimed ?? []).filter(Boolean));
+  for (const s of spaces ?? []) {
+    if (spaceId != null && s?.id !== spaceId) continue;
+    for (const tb of s?.tabs ?? []) {
+      if (tb?.name !== tabName) continue;
+      if (tabId != null && tb.id !== tabId) continue;
+      for (const t of terminals ?? []) {
+        const addr = t?.terminal ?? t?.address ?? null;
+        if (!addr || t.tab !== tb.id || taken.has(addr)) continue;
+        if (t.state && ENDED_TERMINAL_STATES.has(t.state)) continue;
+        if (!folderMatches(t.cwd, folder, realpath)) continue;
+        return { terminal: addr, tabId: tb.id, spaceId: s.id };
+      }
+    }
+  }
+  return null;
+}
