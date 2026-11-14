@@ -24,6 +24,12 @@ import {
   validatePlan,
   validateLeaderPlan,
   normalizeTask,
+  nextMarkerIssue,
+  concurrentDispatchCheck,
+  planSnapshotCheck,
+  countMarkers,
+  markerReposted,
+  normalizePlanBase,
 } from "./plan.js";
 
 const marker = "STAMPEDE_PLAN_x:";
@@ -462,4 +468,110 @@ test("resolvePlanFile with onlyHerdr: a home base serves ~/.herdr files only", a
   assert.equal(ok.plan.planId, "p7");
   assert.equal((await resolvePlanFile("loose.json", context)).ok, false);
   assert.equal((await resolvePlanFile("loose.json", { ...context, onlyHerdr: false })).ok, true);
+});
+
+// Round 10: marker issues are never dropped silently.
+test("nextMarkerIssue: an unreadable issue stays after its marker scrolls off", () => {
+  const previous = { kind: "unreadable", key: "k1", markerKey: "m1", message: "unreadable" };
+  assert.equal(nextMarkerIssue({ previous, outcome: { status: "none" }, markerOnScreen: false }), previous);
+  // Same marker still shown while the Leader is busy (no issue reported this read): kept.
+  assert.equal(nextMarkerIssue({ previous, outcome: { status: "file" }, markerOnScreen: true, markerKey: "m1" }), previous);
+  // A dropped marker issue behaves the same.
+  const dropped = { kind: "dropped", key: "k2", markerKey: "m2" };
+  assert.equal(nextMarkerIssue({ previous: dropped, outcome: { status: "none" } }), dropped);
+});
+test("nextMarkerIssue: a new marker replaces or clears the issue", () => {
+  const previous = { kind: "unreadable", key: "k1", markerKey: "m1" };
+  const fresh = { kind: "unreadable", key: "k9", markerKey: "m9" };
+  assert.equal(nextMarkerIssue({ previous, outcome: { status: "unreadable", issue: fresh }, markerOnScreen: true, markerKey: "m9" }), fresh);
+  assert.equal(nextMarkerIssue({ previous, outcome: { status: "file" }, markerOnScreen: true, markerKey: "m9" }), null);
+  // The same marker becoming readable clears it.
+  assert.equal(nextMarkerIssue({ previous, outcome: { status: "file", plan: {}, planId: "p" }, markerOnScreen: true, markerKey: "m1" }), null);
+});
+test("nextMarkerIssue: a dispatch clears it; repo refusals and other issues as before", () => {
+  const previous = { kind: "dropped", key: "k", markerKey: "m" };
+  assert.equal(nextMarkerIssue({ previous, outcome: { status: "none" }, dispatched: true }), null);
+  const repo = { kind: "repo", planId: "p1", key: "r" };
+  assert.equal(nextMarkerIssue({ previous: repo, outcome: { status: "file", plan: {}, planId: "p1" }, markerOnScreen: true }), repo);
+  assert.equal(nextMarkerIssue({ previous: repo, outcome: { status: "file", plan: {}, planId: "p2" }, markerOnScreen: true }), null);
+  assert.equal(nextMarkerIssue({ previous: repo, outcome: { status: "none" } }), null);
+  assert.equal(nextMarkerIssue({ previous: { message: "needs approvedByUser", key: null }, outcome: { status: "none" } }), null);
+  assert.equal(nextMarkerIssue({ previous: null, outcome: { status: "none" } }), null);
+});
+
+test("concurrentDispatchCheck: no running workers dispatches; otherwise only a concurrent worktree plan with disjoint scopes", () => {
+  const plan = { tasks: [{ id: "new", write_scope: ["docs/**"] }] };
+  assert.deepEqual(concurrentDispatchCheck({ plan, isolation: "worktrees", runningTasks: [] }), { ok: true, reason: null });
+  const running = [{ id: "a", write_scope: ["src/**"] }, { id: "b", write_scope: ["lib/x.js"] }];
+  const waiting = concurrentDispatchCheck({ plan, isolation: "worktrees", runningTasks: running });
+  assert.equal(waiting.ok, false);
+  assert.equal(waiting.code, "working");
+  assert.equal(waiting.reason, "a +1 working");
+  assert.equal(concurrentDispatchCheck({ plan, isolation: "worktrees", runningTasks: [running[0]] }).reason, "a working");
+  const concurrent = { ...plan, concurrent: true };
+  assert.deepEqual(concurrentDispatchCheck({ plan: concurrent, isolation: "worktrees", runningTasks: running }), { ok: true, reason: null });
+  const tabs = concurrentDispatchCheck({ plan: concurrent, isolation: "tabs", runningTasks: running });
+  assert.equal(tabs.ok, false);
+  assert.equal(tabs.reason, "concurrent needs worktrees");
+  const overlap = concurrentDispatchCheck({ plan: { concurrent: true, tasks: [{ id: "n", write_scope: ["src/foo.js"] }] }, isolation: "worktrees", runningTasks: running });
+  assert.equal(overlap.ok, false);
+  assert.equal(overlap.code, "overlap");
+  assert.equal(overlap.reason, "write scope overlaps a");
+  // "concurrent" must be exactly true.
+  assert.equal(concurrentDispatchCheck({ plan: { ...plan, concurrent: "yes" }, isolation: "worktrees", runningTasks: running }).code, "working");
+});
+
+test("planSnapshotCheck: dispatch only while the plan file hash matches the first one seen", () => {
+  assert.deepEqual(planSnapshotCheck({ snapshotHash: "aa", currentHash: "aa" }), { ok: true, changed: false });
+  assert.deepEqual(planSnapshotCheck({ snapshotHash: "aa", currentHash: "bb" }), { ok: false, changed: true });
+  assert.equal(planSnapshotCheck({ snapshotHash: null, currentHash: "bb" }).ok, true);
+  assert.equal(planSnapshotCheck({ snapshotHash: "aa", currentHash: null }).ok, true);
+});
+test("resolvePlanFile returns a content hash that changes with the file", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "stampede-hash-"));
+  const repo = path.join(root, "repo"), home = path.join(root, "home");
+  await Promise.all([mkdir(path.join(repo, ".stampede"), { recursive: true }), mkdir(path.join(home, ".herdr"), { recursive: true })]);
+  const file = path.join(repo, ".stampede", "p.json");
+  const fs = await import("node:fs/promises");
+  const context = { repo, home, readFile: fs.readFile, realpath };
+  await writeFile(file, JSON.stringify(plan));
+  const first = await resolvePlanFile(".stampede/p.json", context);
+  assert.equal(first.hash, markerKey(JSON.stringify(plan)));
+  assert.equal((await resolvePlanFile(".stampede/p.json", context)).hash, first.hash);
+  await writeFile(file, JSON.stringify({ ...plan, title: "edited" }));
+  assert.equal(planSnapshotCheck({ snapshotHash: first.hash, currentHash: (await resolvePlanFile(".stampede/p.json", context)).hash }).changed, true);
+});
+test("markerReposted: a changed marker needs to be printed again", () => {
+  assert.equal(countMarkers(`${marker} @a\nx\n${marker} @a`, marker), 2);
+  assert.equal(countMarkers("none", marker), 0);
+  assert.deepEqual(markerReposted({ seenCount: 2, count: 2 }), { reposted: false, seenCount: 2 });
+  assert.deepEqual(markerReposted({ seenCount: 2, count: 3 }), { reposted: true, seenCount: 3 });
+  // Lines scrolling off lower the count it compares against.
+  assert.deepEqual(markerReposted({ seenCount: 3, count: 1 }), { reposted: false, seenCount: 1 });
+  // A busy Leader's read is only the visible screen: never a re-post.
+  assert.deepEqual(markerReposted({ seenCount: 1, count: 4, leaderBusy: true }), { reposted: false, seenCount: 1 });
+  // Unknown count (issue raised during a busy read): the first full read sets it.
+  assert.deepEqual(markerReposted({ seenCount: null, count: 4 }), { reposted: false, seenCount: 4 });
+});
+
+test("normalizePlanBase and validatePlan: optional local branch name", () => {
+  assert.deepEqual(normalizePlanBase(undefined), { ok: true, base: undefined });
+  assert.deepEqual(normalizePlanBase(null), { ok: true, base: undefined });
+  assert.deepEqual(normalizePlanBase(" release/1.2 "), { ok: true, base: "release/1.2" });
+  assert.deepEqual(normalizePlanBase("main"), { ok: true, base: "main" });
+  for (const bad of [42, true, ["main"], {}]) assert.equal(normalizePlanBase(bad).ok, false, String(bad));
+  for (const unsafe of ["", "  ", "-x", "/main", "a..b", "a b", "a;rm", "x.lock", "dev/", "a//b", "HEAD", "a@{1}", "$(id)", "a/.hidden", "x".repeat(201)]) {
+    assert.equal(normalizePlanBase(unsafe).ok, false, unsafe);
+  }
+  const payload = { approvedByUser: true, tasks: [{ id: "a", request: "r", write_scope: ["a/**"] }] };
+  assert.equal(validatePlan({ ...payload, base: "develop" }).plan.base, "develop");
+  assert.equal("base" in validatePlan(payload).plan, false);
+  assert.equal(validatePlan({ ...payload, base: 7 }).ok, false);
+  assert.equal(validatePlan({ ...payload, base: "../x" }).ok, false);
+});
+test("Leader prompt says workers branch from the checked-out branch (or base)", () => {
+  const prompt = buildLeaderPrompt("claude", ["codex"], marker, "");
+  assert.match(prompt, /branch from the checked-out branch \(or plan "base"\)/);
+  assert.match(prompt, /uncommitted work/);
+  assert.ok(prompt.length < 2700, `prompt grew to ${prompt.length}`);
 });

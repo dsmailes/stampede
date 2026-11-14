@@ -235,7 +235,7 @@ export async function resolvePlanFile(ref, { repo, home, readFile, realpath, onl
     const content = await readFile(resolved, "utf8");
     const plan = JSON.parse(String(content));
     if (!plan || typeof plan !== "object" || isExamplePlan(plan)) throw new Error("Invalid or reserved example plan");
-    return { ok: true, plan, path: resolved };
+    return { ok: true, plan, path: resolved, hash: markerKey(String(content)) };
   } catch (error) { return { ok: false, error: error?.message ?? String(error) }; }
 }
 
@@ -244,6 +244,96 @@ export function markerKey(textOrRef) {
   const value = String(textOrRef ?? "");
   for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 0x01000193);
   return (hash >>> 0).toString(16).padStart(8, "0");
+}
+
+/**
+ * The plan-file snapshot rule: a file marker's content hash is taken when the marker is first resolved,
+ * and a later read with a different hash must not be dispatched. { ok: true } when there is no snapshot
+ * yet, no current hash (inline markers), or the hashes match; { ok: false, changed: true } otherwise.
+ */
+export function planSnapshotCheck({ snapshotHash, currentHash } = {}) {
+  if (!snapshotHash || !currentHash || snapshotHash === currentHash) return { ok: true, changed: false };
+  return { ok: false, changed: true };
+}
+
+/** Issue kinds that stay visible after their marker scrolls off, until another marker or a dispatch. */
+export const STICKY_MARKER_ISSUES = Object.freeze(["unreadable", "dropped", "changed"]);
+
+/**
+ * The run's markerIssue after a Leader read.
+ * - `dispatched`: a dispatch succeeded -> null.
+ * - `outcome.issue`: the read reported a (new or repeated) issue -> that issue.
+ * - previous "repo" refusal: kept while the read still shows that plan (`outcome.plan`, same planId).
+ * - previous "unreadable"/"dropped"/"changed": kept while no marker is on screen, or while the same
+ *   marker (`markerKey`) is still shown and still has no dispatchable plan; cleared by a different
+ *   marker or by the same marker becoming readable (`outcome.plan`).
+ * - anything else -> null.
+ */
+export function nextMarkerIssue({ previous = null, outcome = {}, markerOnScreen = false, markerKey: key = null, dispatched = false } = {}) {
+  if (dispatched) return null;
+  if (outcome?.issue) return outcome.issue;
+  if (!previous) return null;
+  if (previous.kind === "repo") return outcome?.plan && previous.planId === outcome.planId ? previous : null;
+  if (STICKY_MARKER_ISSUES.includes(previous.kind)) {
+    if (!markerOnScreen) return previous;
+    if (previous.markerKey && key === previous.markerKey && !outcome?.plan) return previous;
+    return null;
+  }
+  return null;
+}
+
+/** How many times `prefix` occurs in `text` (a re-posted marker adds one; scrolling removes). */
+export function countMarkers(text, prefix) {
+  if (!text || !prefix) return 0;
+  let n = 0;
+  for (let i = text.indexOf(prefix); i !== -1; i = text.indexOf(prefix, i + prefix.length)) n++;
+  return n;
+}
+
+/**
+ * Whether the marker behind a "changed" issue was printed again. `seenCount` is the number of markers
+ * on a full (idle) screen when the issue was set or last checked (null: not known yet). A busy
+ * Leader's read is only the visible screen, so it neither counts as a re-post nor updates the count.
+ * Returns { reposted, seenCount } with the count to store (it only goes down, as lines scroll off).
+ */
+export function markerReposted({ seenCount = null, count, leaderBusy = false } = {}) {
+  if (leaderBusy || !Number.isFinite(count)) return { reposted: false, seenCount };
+  if (!Number.isFinite(seenCount)) return { reposted: false, seenCount: count };
+  if (count > seenCount) return { reposted: true, seenCount: count };
+  return { reposted: false, seenCount: Math.min(seenCount, count) };
+}
+
+/** "a" or "a +2" for a list of task ids. */
+function taskListLabel(ids) {
+  return ids.length > 1 ? `${ids[0]} +${ids.length - 1}` : (ids[0] ?? "a worker");
+}
+
+/**
+ * May a plan be dispatched while other workers are still running? `runningTasks` are the tasks whose
+ * worker is working ({ id, write_scope }); `isolation` is the plan's resolved isolation.
+ * Returns { ok: true } or { ok: false, code, reason, tasks } where code is "working" (not concurrent;
+ * reason "<task> working"), "worktrees" (concurrent needs worktree isolation) or "overlap" (a write
+ * scope overlaps a running task's).
+ */
+export function concurrentDispatchCheck({ plan, isolation, runningTasks } = {}) {
+  const running = (runningTasks ?? []).filter((t) => t && t.id);
+  if (!running.length) return { ok: true, reason: null };
+  const ids = running.map((t) => t.id);
+  if (plan?.concurrent !== true) return { ok: false, code: "working", reason: `${taskListLabel(ids)} working`, tasks: ids };
+  if (isolation !== "worktrees") return { ok: false, code: "worktrees", reason: "concurrent needs worktrees", tasks: ids };
+  const hit = new Set();
+  for (const task of plan.tasks ?? []) {
+    for (const r of running) {
+      const a = { id: "new", write_scope: Array.isArray(task?.write_scope) ? task.write_scope : ["**"] };
+      const b = { id: r.id, write_scope: Array.isArray(r.write_scope) ? r.write_scope : ["**"] };
+      if (findScopeOverlaps([a, b]).length) hit.add(r.id);
+    }
+  }
+  if (hit.size) {
+    const list = [...hit];
+    return { ok: false, code: "overlap", reason: `write scope overlaps ${taskListLabel(list)}`, tasks: list };
+  }
+  return { ok: true, reason: null };
 }
 
 export function legacyIsolationGuess(plan) {
@@ -360,7 +450,7 @@ export function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
     `2. Propose a parallel task breakdown where independent tasks have disjoint write_scope globs and assign each task a preferred_harness from [${wList}]. Tasks can optionally specify "model" (e.g. ${modelExamples}), "effort" (codex only: low|medium|high), and "fallback" (ordered alternative harnesses).`,
     `3. Ask the user to confirm or adjust the plan. Do NOT emit the handoff marker until the user explicitly approves.`,
     `4. Once approved, write the plan JSON to .stampede/plan-<planId>.json in the repository. Print the marker with that short repo-relative path on one line as the last line of your reply, then stop: ${marker} @.stampede/plan-<planId>.json. The file must be inside the repository or ~/.herdr. Inline markers must fit on one screen (under ~40 lines) and contain no backslashes (Markdown strips them).`,
-    `An optional "isolation" plan field may be "tabs" or "worktrees". Tasks may include optional "model" and "fallback". Plans may set "repo" (absolute path of the git repository the workers should work in); it is required when your folder is not a git repository.`,
+    `An optional "isolation" plan field may be "tabs" or "worktrees". Worktrees branch from the checked-out branch (or plan "base"), so workers cannot see uncommitted work in the main checkout. Plans may set "repo" (absolute path of the git repository the workers should work in); it is required when your folder is not a git repository.`,
     `Format example only: never use planId "${EXAMPLE_PLAN_ID}" or task id "example-task" (Stampede ignores planId ${EXAMPLE_PLAN_ID}):`,
     `${marker} {"planId":"${EXAMPLE_PLAN_ID}","title":"Short summary","approvedByUser":true,"tasks":[{"id":"example-task","title":"Example task","request":"Detailed instructions for the worker","write_scope":["src/foo/**"],"preferred_harness":"${workerKeys[0] ?? leaderKey}"}]}`,
     ``, `5. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
@@ -492,6 +582,25 @@ export function normalizePlanRepo(value) {
   return { ok: true, repo };
 }
 
+export const MAX_PLAN_BASE_LENGTH = 200;
+
+/**
+ * The plan-level "base" field (branch worktrees start from): { ok: true, base } (undefined when absent)
+ * or { ok: false, error }. Must be a safe local branch name: letters, digits, ".", "_", "-", "/"; no
+ * leading "-" or "/", no "..", "//", "@{", trailing "/" or ".", or ".lock" suffix.
+ */
+export function normalizePlanBase(value) {
+  if (value === undefined || value === null) return { ok: true, base: undefined };
+  if (typeof value !== "string") return { ok: false, error: `base must be a string (a local branch name).` };
+  const base = value.trim();
+  if (!base) return { ok: false, error: `base must not be empty or whitespace.` };
+  if (base.length > MAX_PLAN_BASE_LENGTH) return { ok: false, error: `base must be at most ${MAX_PLAN_BASE_LENGTH} characters.` };
+  const unsafe = !/^[A-Za-z0-9._/-]+$/.test(base) || /^[-/.]/.test(base) || /[/.]$/.test(base) ||
+    base.includes("..") || base.includes("//") || base.includes("/.") || base.endsWith(".lock") || base === "HEAD";
+  if (unsafe) return { ok: false, error: `base "${base}" is not a safe local branch name.` };
+  return { ok: true, base };
+}
+
 export function validatePlan(payload, defaultHarness = "claude") {
   if (!payload || typeof payload !== "object") {
     return { ok: false, error: "Payload must be a JSON object." };
@@ -522,10 +631,12 @@ export function validatePlan(payload, defaultHarness = "claude") {
 
   const repoCheck = normalizePlanRepo(payload.repo);
   if (!repoCheck.ok) return { ok: false, error: repoCheck.error };
+  const baseCheck = normalizePlanBase(payload.base);
+  if (!baseCheck.ok) return { ok: false, error: baseCheck.error };
 
   const title = typeof payload.title === "string" && payload.title.trim() ? payload.title.trim() : "Stampede Plan";
-  const { repo: _repo, ...rest } = payload;
-  return { ok: true, plan: { ...rest, title, tasks, ...(repoCheck.repo ? { repo: repoCheck.repo } : {}) } };
+  const { repo: _repo, base: _base, ...rest } = payload;
+  return { ok: true, plan: { ...rest, title, tasks, ...(repoCheck.repo ? { repo: repoCheck.repo } : {}), ...(baseCheck.base ? { base: baseCheck.base } : {}) } };
 }
 
 export const validateLeaderPlan = validatePlan;
