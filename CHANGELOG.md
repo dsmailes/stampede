@@ -4,6 +4,8 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-14
+
 ### Fixed
 
 - Record each worker's terminal, tab and space after launch (and repair runs that lost them), so live workers no longer show as gone, offer Relaunch, or stop holding the next plan.
@@ -51,5 +53,6 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 - Persist task contracts and leases in SQLite, with dependency scheduling, status reporting, crash recovery, and rate-limit cooldowns.
 - Support project initialization, harness discovery, and configurable integration validation commands.
 
-[Unreleased]: https://github.com/dsmailes/stampede/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/dsmailes/stampede/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/dsmailes/stampede/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/dsmailes/stampede/releases/tag/v0.2.0
