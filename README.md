@@ -13,7 +13,7 @@ Stampede accelerates software engineering workflows by coordinating fleets of AI
 Instead of locking developers into a single model, vendor, or agent CLI, Stampede leverages [Herdr](https://herdr.dev)'s multi-harness terminal platform to let teams combine any supported agent harness (`claude`, `codex`, `gemini`, `opencode`, `cursor`, `aider`, and more) into an orchestrated workflow:
 
 - **Leader–Worker Architecture**: A designated Leader agent analyzes the repository, gathers project requirements, and formulates a structured execution plan with non-overlapping `write_scope` globs across parallel workers.
-- **Git Worktree Isolation**: Each worker runs inside an isolated Git worktree (`~/.herdr/worktrees/<repo>/stampede-<task-id>`) on its own task branch. Workers can edit, test, and commit concurrently without stepping on each other's files.
+- **Git Worktree Isolation**: Each worker runs inside an isolated Git worktree (`~/.herdr/worktrees/<repo>/stampede-<task-id>`) on its own task branch (branching from the checked-out branch or the plan's `"base"` branch). Workers can edit, test, and commit concurrently without stepping on each other's files. Because worktrees branch from committed git history, uncommitted work in the main checkout is not visible to workers; commit any work you want workers to see.
 - **Deterministic Ground Truth**: Tasks transition based on actual Git commits and test runs rather than LLM self-reporting. Merges are validated and sequenced onto a unified integration branch (`stampede/integration`) with clear audit trails.
 - **Dual Runtime**:
   - **Herdr.app GPUI Mod**: A desktop UI with coordinator setup dialogs, space organization, and live status monitors for running tasks.
@@ -56,7 +56,7 @@ Click **Start Coordinated Stampede →** (optionally typing your goal first):
 - Stampede opens a focused **`Leader (<harness>)`** tab in your space.
 - Discuss what you want to build or fix with the Leader. The Leader inspects the repository in read-only mode and proposes a parallel task breakdown with disjoint `write_scope` globs across your Worker harnesses. The Leader prompt's example marker uses the reserved planId `EXAMPLE`, which Stampede never dispatches, so real plans use ids like `round-1` or `round-2`.
 - Reply to approve the plan. As soon as you approve, Stampede automatically:
-  1. Creates an isolated Git worktree (`~/.herdr/worktrees/<repo>/stampede-<task-id>`) on branch `stampede/<task-id>` for each task.
+  1. Creates an isolated Git worktree (`~/.herdr/worktrees/<repo>/stampede-<task-id>`) on branch `stampede/<task-id>` for each task (branching from the checked-out branch or the plan's `"base"` branch).
   2. Launches each assigned Worker harness concurrently in its own worktree space (nested under your repository in the Herdr Spaces sidebar).
   3. Lets you merge all verified worker branches onto `stampede/integration` in one click (**Integrate onto `stampede/integration`**).
 
@@ -122,6 +122,37 @@ A plan may set an optional top-level `"isolation"` field. When present, it overr
 - `"tabs"`: workers run as tabs in the same checkout.
 
 This field replaces the old detection based on request wording (such as "in this same checkout" or "do not commit"). Stampede no longer guesses isolation from task text.
+
+### Worktree Base Branch (`base` plan field)
+
+A plan may set an optional top-level `"base"` string field specifying the local branch that worker worktrees branch from:
+
+- **Default:** When omitted, worktrees branch from the repository's currently checked-out branch (`git rev-parse --abbrev-ref HEAD`).
+- **Validation:** Must be a valid local git branch name (verified via `git rev-parse --verify refs/heads/<base>`). If the branch does not exist locally or the name is invalid, Stampede refuses dispatch with a marker issue on the coordinator dashboard (similar to a `"repo"` refusal).
+- **Uncommitted work visibility:** Because Git worktrees branch from committed git history (either the checked-out branch or `"base"`), **uncommitted work in the main checkout is not visible to workers**. Always commit any changes you want workers to see or build upon before dispatching tasks.
+
+### Concurrent Plan Execution (`concurrent` plan field)
+
+A plan may set an optional top-level `"concurrent": true` boolean field (default: `false`):
+
+- **Default worker guard:** By default, Stampede prevents a new plan from dispatching while any workers from prior rounds are still running.
+- **Concurrent execution:** When `"concurrent": true` is set, Stampede permits dispatching while prior workers are still running, provided two safety conditions are met:
+  1. The plan resolves to `"worktrees"` isolation (concurrent execution is not supported with `"tabs"` isolation in the same checkout).
+  2. The `write_scope` glob patterns of the new tasks do not overlap with the `write_scope` of any still-running task from previous rounds (verified using the existing write-scope overlap check).
+- **Waiting with clear reasons:** If scopes overlap or isolation is not worktrees, Stampede holds dispatch and explains why in the dashboard header:
+  - `"waiting: write scope overlaps <task>"`
+  - `"waiting: concurrent needs worktrees"`
+- **Dashboard continuity:** Still-running tasks from the previous round remain in `run.tasks` and run history, so their rows remain visible in the dashboard alongside newly dispatched tasks.
+
+### Plan File Snapshots & Immutability
+
+When a file marker is used (e.g. `@.stampede/plan-<planId>.json`):
+
+- **Snapshot on discovery:** When Stampede first detects a file marker, it immediately resolves the plan file and records a content hash (FNV-1a).
+- **Dispatch verification:** At dispatch time, Stampede re-reads the file to verify that the content hash matches.
+- **Modification detection:** If the plan file was modified on disk after the marker was posted, dispatch is refused, the pending marker is cleared, and the dashboard displays an issue: `Plan file changed after the marker was posted; print the marker again`.
+- **Updating a plan:** To apply edits made after posting, have the Leader (or user) emit the marker again. Stampede captures the updated content hash and proceeds with dispatch.
+- **Inline markers:** Single-line inline markers (`STAMPEDE_PLAN_<token>: {...}`) are inherently immutable.
 
 ### Per-Task Model, Effort & Fallback Fields
 
@@ -207,6 +238,20 @@ The Herdr GPUI mod (`Cmd+Shift+S`) provides visual controls for model selection 
    - If the Leader agent terminal hits a usage limit, the dashboard displays a prominent red banner: `Leader hit usage limit, resets HH:MM` and notifies once.
    - The Leader is **never** switched automatically to preserve conversational and project context.
 
+6. **Task Relaunch ("Relaunch" Action):**
+   - On the live coordinator dashboard, any task row whose status is `failed` or `blocked`, or whose worker terminal is no longer open (e.g. terminal exited, closed, or died due to OS errors such as macOS EPERM on external volumes), displays a **Relaunch** action button.
+   - Clicking **Relaunch**:
+     - Opens a fresh worker terminal for the same task with the same harness (or its current failover harness), model, and reasoning effort.
+     - Operates in the same worktree and branch if they still exist (or recreates the worktree from the task branch if it was removed).
+     - Supplies the original task request plus a resumption instruction: `"This is a relaunch of task <id>; check git status and the branch log before starting."`
+     - Updates the task row in the dashboard (assigns the new terminal, increments `relaunchCount`, and records `relaunchedAt`).
+     - A task whose terminal still exists and is actively working cannot be relaunched. Standard folder-trust rules apply.
+
+7. **Detailed Worker Wait Status & Persistent Marker Issues:**
+   - **Worker hold explanation:** When dispatch or polling is held by running workers, the dashboard header indicates which task is running and since when: `"waiting: <task> working since HH:MM"` (or `"waiting: <task> +N"` if multiple workers are running). A task whose terminal no longer exists or whose agent status is not "working" never counts as running, preventing phantom worker holds.
+   - **Concurrent hold reasons:** If a plan with `"concurrent": true` is held, the header states why: `"waiting: write scope overlaps <task>"` or `"waiting: concurrent needs worktrees"`.
+   - **Persistent marker issues:** When a marker is unreadable, points to a changed plan file, has an invalid repo or base branch, or is dropped for any other reason, Stampede records the issue in `run.markerIssue`. An unreadable or dropped marker issue **stays visible** on the dashboard even when the marker line scrolls off the visible terminal screen during subsequent reads, remaining until a new marker is posted or a dispatch succeeds. Notifications continue to fire once per issue key.
+
 ### Limitations & Operational Constraints
 
 - **Visible screen text detection:** Usage-limit detection inspects the last ~25 non-empty lines of visible terminal text using `hc read`. Sentence patterns match provider-specific error phrases (e.g. `usage limit reached`, `quota exceeded`, `RESOURCE_EXHAUSTED`). Code snippets, comments, diff gutters (`+`, `-`, `|`), and prose discussing rate limits are rejected to avoid false positives, but atypical or updated CLI phrasing might not trigger detection.
@@ -220,7 +265,9 @@ The Herdr GPUI mod (`Cmd+Shift+S`) provides visual controls for model selection 
 
 - **Native Herdr.app GPUI Dialog ([`herdr-app/mods/stampede/main.js`](herdr-app/mods/stampede/main.js)):** Visual harness discovery via `knownAgents()`, 1-click sign-in tabs, persistent Leader/Worker selection, automatic `STAMPEDE_PLAN_<token>:` detection via `hc read`, and parallel worktree space creation.
 - **Interactive Terminal Console (`start` / `console` / `login`):** Full terminal setup and sign-in flow for `herdr` TUI and CLI sessions ([`src/console.ts`](src/console.ts)).
-- **Worktree-Isolated Concurrent Execution (`run`):** Runs parallel worker harnesses in isolated worktrees on dedicated `stampede/<task-id>` branches pinned to `--base`.
+- **Worktree-Isolated Concurrent Execution (`run`):** Runs parallel worker harnesses in isolated worktrees on dedicated `stampede/<task-id>` branches pinned to the checked-out branch or `--base`. Supports opt-in concurrent plan execution (`"concurrent": true`) across rounds with disjoint write scopes.
+- **Task Relaunch & Resumption:** 1-click **Relaunch** action on the coordinator dashboard restarts failed, blocked, or terminated workers in their existing worktree and branch with preserved model and effort settings.
+- **Plan File Snapshotting & Integrity:** Hashes plan files upon discovery to ensure post-approval edits require explicit marker re-emission before dispatch.
 - **Per-Task Model Selection & Reasoning Effort:** Configurable models and reasoning parameters per task (`claude --model`, `codex -m / -c model_reasoning_effort`, `agy --model`) with UI presets in the setup dialog and plan-level overrides.
 - **Active Usage-Limit Detection & Safe Failover:** Non-intrusive terminal reading detects provider quota exhaustion and rate limits, highlights affected workers, alerts with parsed reset times, and coordinates clean same-worktree failover (capped at 2 switches per task).
 - **Git Ground-Truth Verification:** Never trusts worker self-reports alone; verifies commit ancestry, clean working tree, and `write_scope` boundaries before marking any task `verified`.
@@ -272,15 +319,31 @@ Harness names are case-insensitive, and `antigravity` is accepted as an alias fo
   - **Print the marker as the last line of the reply:** Have the Leader emit the marker as the final line of its message and stop. While the Leader is working, Herdr only exposes its visible screen. A marker that Stampede sees on any read is remembered ("marker pending") and launches even after it scrolls off; only a marker that scrolled off before any read was taken is picked up when the Leader goes idle.
   - **Check the dashboard header labels:** The coordinator header displays real-time read and dispatch states after "last read":
     - `"screen only, Leader working"`: Herdr is reading only the visible screen because the Leader is actively running. Stampede will dispatch pending markers or read full history once the Leader pauses.
-    - `"waiting: <reason>"` (for example, `"waiting: worker running"`, `"waiting: dispatching"`, or `"waiting: no leader terminal"`): Polling is temporarily deferred while workers are running or another operation is completing.
+    - `"waiting: <reason>"`: Polling is temporarily deferred. Explanations include:
+      - `"waiting: <task> working since HH:MM"` (or `<task> +N`): Held by active workers from a previous round.
+      - `"waiting: write scope overlaps <task>"`: A plan with `"concurrent": true` is waiting because its task write scope overlaps a still-running task.
+      - `"waiting: concurrent needs worktrees"`: A plan with `"concurrent": true` requires `"worktrees"` isolation.
+      - `"waiting: dispatching"`: A dispatch operation is currently in progress.
+      - `"waiting: no leader terminal"`: The Leader pane is unavailable.
     - `"marker pending"`: A valid plan marker was detected on screen and is queued for dispatch.
     - `"marker launched (<planId>)"`: The detected marker has already been dispatched for plan `<planId>`. Stampede tracks dispatched marker identities in the run state, recognizing already-launched markers immediately without re-reading or re-parsing the plan file and avoiding unreadable-file warnings.
   - **If nothing happens:** Verify that the header's "last read" timestamp is moving. If polling has stalled or the dashboard pane was closed, press **`Cmd+Shift+S`** in the space and click **Show dashboard** in the setup dialog to reopen or focus and reload the live dashboard pane (pressing `Cmd+Shift+S` alone opens the setup dialog; clicking **Show dashboard** restores the live run's dashboard).
 
-### "Plan marker found but unreadable" appearing and disappearing after setting "repo"
+### Plan file changed after marker was posted
 
-- **Cause:** In earlier versions, if the Leader ran outside the target git repository (such as in a parent directory or home folder) and emitted a relative marker like `@.herdr/plan.json`, dispatching the plan with `"repo"` switched the run's repository to the target repository. On subsequent polling reads while the Leader was idle, Stampede re-resolved the relative marker path against the new repository rather than the Leader's folder, causing the file to appear missing or unreadable and the banner to flicker on and off.
-- **Fix:** Fixed. Stampede identifies dispatched markers before attempting any file read (displaying `"marker launched (<planId>)"` in the header) and resolves relative `@path` markers against the Leader's own folder first before checking `run.repo`. If you ever see an unreadable marker banner, have the Leader print a new marker with an absolute path (or write to `@.stampede/plan-<planId>.json` inside the repository).
+- **Cause:** Stampede captures a content hash of the plan file when the marker is first seen. If the file is modified on disk before dispatch occurs, dispatch is blocked to prevent running unreviewed or inconsistent edits.
+- **Fix:** Have the Leader emit the plan marker again (e.g. `STAMPEDE_PLAN_<token>: @.stampede/plan-<planId>.json`). Stampede records the new content hash and dispatches the updated plan.
+
+### Worker terminal exited or died (macOS EPERM / crash)
+
+- **Cause:** A worker terminal crashed, closed, or terminated unexpectedly (for example, due to OS file permission errors like macOS EPERM on external volumes or terminal exit).
+- **Fix:** On the coordinator dashboard, locate the affected task row and click **Relaunch**. Stampede opens a fresh worker terminal with the same harness, model, and effort in the existing worktree and branch, instructing the new worker to check git status and the branch log before resuming work.
+
+### "Plan marker found but unreadable" or dropped marker issue stays visible
+
+- **Cause:** A relative marker path could not be resolved, the referenced plan file was deleted or unreadable, the base branch was invalid, or the plan file was modified after posting.
+- **Behavior:** Unreadable and dropped marker issues **stay visible** on the coordinator dashboard even after the marker line scrolls off the Leader terminal screen, ensuring drops are never silent. The issue remains until a new marker is posted or a dispatch succeeds.
+- **Fix:** Check the issue reason on the dashboard. Verify that the file path and local base branch exist. Have the Leader emit a new marker with a valid path (or write to `@.stampede/plan-<planId>.json` inside the repository). Emitting a new marker replaces the previous issue and triggers dispatch.
 
 ---
 
