@@ -343,6 +343,32 @@ export function resolveIsolation(run, plan) {
   return ["tabs", "worktrees"].includes(plan?.isolation) ? plan.isolation : (["tabs", "worktrees"].includes(run?.isolation) ? run.isolation : "worktrees");
 }
 
+export const WORKER_PLACEMENTS = Object.freeze(["tabs", "spaces"]);
+/** Plan "workerPlacement": absent means "tabs"; anything else unknown is a plan issue. */
+export function normalizeWorkerPlacement(value) {
+  if (value === undefined || value === null) return { ok: true, placement: "tabs" };
+  if (typeof value === "string" && WORKER_PLACEMENTS.includes(value)) return { ok: true, placement: value };
+  return { ok: false, error: `workerPlacement "${String(value)}" must be "tabs" or "spaces".` };
+}
+/** A task's stored placement; tasks launched before the field existed opened in their own space. */
+export function taskWorkerPlacement(task) {
+  return WORKER_PLACEMENTS.includes(task?.workerPlacement) ? task.workerPlacement : "spaces";
+}
+/**
+ * Where a worker opens: { kind: "tab", space } (a tab in that space) or { kind: "space", space: null }
+ * (a new space). Same-checkout ("tabs" isolation) workers open as tabs in the task's space when it is
+ * alive, else the run's. Worktree workers placed as "tabs" use the run's space when alive, else the
+ * task's old space, else a new space; "spaces" reuse the task's old space when alive, else a new one.
+ */
+export function workerLaunchTarget({ isolation, placement, runSpace = null, taskSpace = null, runSpaceAlive = false, taskSpaceAlive = false } = {}) {
+  const taskOk = Boolean(taskSpaceAlive) && taskSpace != null;
+  const runOk = Boolean(runSpaceAlive) && runSpace != null;
+  if (isolation === "tabs") return { kind: "tab", space: taskOk ? taskSpace : runSpace };
+  if (placement !== "spaces" && runOk) return { kind: "tab", space: runSpace };
+  if (taskOk) return { kind: "tab", space: taskSpace };
+  return { kind: "space", space: null };
+}
+
 function globRegex(glob) {
   let out = "^";
   for (let i = 0; i < glob.length; i++) {
@@ -391,6 +417,13 @@ export function isValidModelName(s) {
   return typeof s === "string" && MODEL_NAME_RE.test(s);
 }
 
+/** Effort args; only codex takes them (`-c model_reasoning_effort=<effort>`), other harnesses get none. */
+export function effortArgsFor(harness, effort) {
+  if (normalizeHarnessKind(harness) !== "codex" || typeof effort !== "string") return [];
+  const eff = effort.trim().toLowerCase();
+  return eff === "low" || eff === "medium" || eff === "high" ? ["-c", `model_reasoning_effort=${eff}`] : [];
+}
+
 export function modelArgsFor(harness, model, effort) {
   if (typeof model !== "string") return { args: [] };
   const m = model.trim();
@@ -401,14 +434,7 @@ export function modelArgsFor(harness, model, effort) {
     return { args: ["--model", m] };
   }
   if (norm === "codex") {
-    const args = ["-m", m];
-    if (typeof effort === "string") {
-      const eff = effort.trim().toLowerCase();
-      if (eff === "low" || eff === "medium" || eff === "high") {
-        args.push("-c", `model_reasoning_effort=${eff}`);
-      }
-    }
-    return { args };
+    return { args: ["-m", m, ...effortArgsFor(norm, effort)] };
   }
   if (norm === "agy") {
     return { args: ["--model", m] };
@@ -634,6 +660,9 @@ export function validatePlan(payload, defaultHarness = "claude") {
   const baseCheck = normalizePlanBase(payload.base);
   if (!baseCheck.ok) return { ok: false, error: baseCheck.error };
 
+  const placementCheck = normalizeWorkerPlacement(payload.workerPlacement);
+  if (!placementCheck.ok) return { ok: false, error: placementCheck.error };
+
   const title = typeof payload.title === "string" && payload.title.trim() ? payload.title.trim() : "Stampede Plan";
   const { repo: _repo, base: _base, ...rest } = payload;
   return { ok: true, plan: { ...rest, title, tasks, ...(repoCheck.repo ? { repo: repoCheck.repo } : {}), ...(baseCheck.base ? { base: baseCheck.base } : {}) } };
@@ -647,19 +676,19 @@ export function argvForTask(agentObj, task) {
   const bin = (base[0] || "").split("/").pop();
 
   const model = typeof task?.model === "string" ? task.model.trim() : "";
-  if (model && isValidModelName(model)) {
-    const rawHarness = agentObj?.key || bin || "";
-    const harness = normalizeHarnessKind(rawHarness);
-    const { args } = modelArgsFor(harness, model, task?.effort);
-    if (args && args.length > 0) {
-      const iIdx = base.indexOf("-i");
-      const piIdx = base.indexOf("--prompt-interactive");
-      const insertAt = iIdx !== -1 ? iIdx : (piIdx !== -1 ? piIdx : -1);
-      if (insertAt !== -1) {
-        base.splice(insertAt, 0, ...args);
-      } else {
-        base.push(...args);
-      }
+  const harness = normalizeHarnessKind(agentObj?.key || bin || "");
+  // A valid model brings its own flags (codex adds effort to them); effort alone still applies to codex.
+  const args = model && isValidModelName(model)
+    ? (modelArgsFor(harness, model, task?.effort).args ?? [])
+    : effortArgsFor(harness, task?.effort);
+  if (args.length > 0) {
+    const iIdx = base.indexOf("-i");
+    const piIdx = base.indexOf("--prompt-interactive");
+    const insertAt = iIdx !== -1 ? iIdx : (piIdx !== -1 ? piIdx : -1);
+    if (insertAt !== -1) {
+      base.splice(insertAt, 0, ...args);
+    } else {
+      base.push(...args);
     }
   }
 

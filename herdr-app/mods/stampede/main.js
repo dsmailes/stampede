@@ -51,6 +51,9 @@ import {
   countMarkers,
   markerReposted,
   normalizePlanBase,
+  normalizeWorkerPlacement,
+  taskWorkerPlacement,
+  workerLaunchTarget,
 } from "./lib/plan.js";
 import { resolveWorkerRepo, isHomeFolder } from "./lib/worker-folder.js";
 import {
@@ -1604,6 +1607,9 @@ export default class StampedeMod extends View {
     // Isolation comes from the plan field or the run, never from the request wording.
     const isolation = resolveIsolation(current, plan);
     const wantsSameCheckout = isolation === "tabs";
+    // Worktree workers open as tabs in the run's space unless the plan says "spaces"; stored per task.
+    const placementCheck = normalizeWorkerPlacement(plan.workerPlacement);
+    const placement = placementCheck.ok ? placementCheck.placement : "tabs";
     const legacy = legacyIsolationGuess(plan);
     if (legacy !== isolation) {
       warn(`run ${runId} plan ${planId}: isolation is "${isolation}" (plan field or run setting); the old wording guess would have chosen "${legacy}". Not acting on the guess.`);
@@ -1687,6 +1693,7 @@ export default class StampedeMod extends View {
           tabName: `${id} (${harness})`,
           branch: `stampede/${id}`,
           sameCheckout: wantsSameCheckout,
+          workerPlacement: placement,
         };
       })],
     };
@@ -1751,16 +1758,29 @@ export default class StampedeMod extends View {
             await this.linkNodeModules(updated.repo, wtPath, updated.machine);
           }
 
-          const res = run("space.new", {
-            folder: wtPath,
-            machine: updated.machine,
-            tab: task.tabName,
-            argv: argvForTask(agentObj, task),
-            task: workerPrompt,
-          });
+          const runSpaceAlive = updated.spaceId != null && spaces().some((s) => s.id === updated.spaceId);
+          const target = workerLaunchTarget({ isolation, placement: task.workerPlacement, runSpace: updated.spaceId, runSpaceAlive });
+          if (task.workerPlacement === "tabs" && target.kind === "space") {
+            warn(`run ${runId} task ${task.id}: the run's space ${updated.spaceId ?? "(none)"} is gone; opening the worker in a new space instead of a tab.`);
+          }
+          const res = target.kind === "tab"
+            ? run("tab.new", {
+              name: task.tabName,
+              space: target.space,
+              folder: wtPath,
+              argv: argvForTask(agentObj, task),
+              task: workerPrompt,
+            })
+            : run("space.new", {
+              folder: wtPath,
+              machine: updated.machine,
+              tab: task.tabName,
+              argv: argvForTask(agentObj, task),
+              task: workerPrompt,
+            });
           task.tabId = res?.tab ?? null;
           task.terminal = res?.terminal ?? null;
-          task.spaceId = res?.space ?? null;
+          task.spaceId = res?.space ?? (target.kind === "tab" ? target.space : null) ?? null;
         }
       }
       // Merge the launched task details into the latest record (other fields, and carried rows, may have moved on).
@@ -1777,7 +1797,9 @@ export default class StampedeMod extends View {
         title: round > 1 ? `Stampede Dispatched (Round ${round}: ${launched} workers)` : `Stampede Dispatched (${launched} workers)`,
         body: wantsSameCheckout
           ? `Launched ${launched} parallel worker tabs in ${updated.repoName}.`
-          : `Launched ${launched} isolated worktree spaces in parallel in ${updated.repoName}.`,
+          : placement === "spaces"
+            ? `Launched ${launched} isolated worktree spaces in parallel in ${updated.repoName}.`
+            : `Launched ${launched} isolated worktree tabs in parallel in ${updated.repoName}.`,
         level: "success",
       });
       if (launchFailures.length) {
@@ -2346,9 +2368,24 @@ export default class StampedeMod extends View {
         const prompt = buildWorkerPrompt(promptTask, baseBranch, sameCheckout);
         const tabName = `${taskId} (${harness})`;
         const argv = argvForTask(this.agentFor(harness), latestTask);
-        const spaceAlive = Boolean(latestTask.spaceId) && spaces().some((s) => s.id === latestTask.spaceId);
-        const res = sameCheckout || spaceAlive
-          ? run("tab.new", { name: tabName, space: (spaceAlive ? latestTask.spaceId : latestRun.spaceId) ?? undefined, folder, argv, task: prompt })
+        const liveSpaces = spaces();
+        const spaceAlive = Boolean(latestTask.spaceId) && liveSpaces.some((s) => s.id === latestTask.spaceId);
+        const runSpaceAlive = latestRun.spaceId != null && liveSpaces.some((s) => s.id === latestRun.spaceId);
+        // The task keeps the placement it started with (tasks from before the field opened in spaces).
+        const placement = taskWorkerPlacement(latestTask);
+        const target = workerLaunchTarget({
+          isolation: sameCheckout ? "tabs" : "worktrees",
+          placement,
+          runSpace: latestRun.spaceId ?? null,
+          taskSpace: latestTask.spaceId ?? null,
+          runSpaceAlive,
+          taskSpaceAlive: spaceAlive,
+        });
+        if (!sameCheckout && placement === "tabs" && target.kind === "space") {
+          warn(`relaunch of ${taskId}: neither the run's space nor the task's old space is open; opening a new space.`);
+        }
+        const res = target.kind === "tab"
+          ? run("tab.new", { name: tabName, space: target.space ?? undefined, folder, argv, task: prompt })
           : run("space.new", { folder, machine: latestRun.machine, tab: tabName, argv, task: prompt });
         this.updateTask(runId, taskId, (x) => {
           const { launchError: _l, relaunchIssue: _r, limitHit: _h, failoverIssue: _f, finished: _d, ...rest } = x;
@@ -2357,7 +2394,7 @@ export default class StampedeMod extends View {
             tabName,
             tabId: res?.tab ?? null,
             terminal: res?.terminal ?? null,
-            spaceId: res?.space ?? (spaceAlive ? x.spaceId : null) ?? null,
+            spaceId: res?.space ?? (target.kind === "tab" ? target.space : null) ?? null,
             ...(sameCheckout ? {} : { worktree }),
             baseBranch,
             relaunchCount: (x.relaunchCount ?? 0) + 1,

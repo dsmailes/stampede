@@ -30,6 +30,10 @@ import {
   countMarkers,
   markerReposted,
   normalizePlanBase,
+  normalizeWorkerPlacement,
+  taskWorkerPlacement,
+  workerLaunchTarget,
+  effortArgsFor,
 } from "./plan.js";
 
 const marker = "STAMPEDE_PLAN_x:";
@@ -574,4 +578,68 @@ test("Leader prompt says workers branch from the checked-out branch (or base)", 
   assert.match(prompt, /branch from the checked-out branch \(or plan "base"\)/);
   assert.match(prompt, /uncommitted work/);
   assert.ok(prompt.length < 2700, `prompt grew to ${prompt.length}`);
+});
+
+test("workerPlacement: defaults to tabs, accepts spaces, rejects unknown values as a plan issue", () => {
+  assert.deepEqual(normalizeWorkerPlacement(undefined), { ok: true, placement: "tabs" });
+  assert.deepEqual(normalizeWorkerPlacement(null), { ok: true, placement: "tabs" });
+  assert.deepEqual(normalizeWorkerPlacement("tabs"), { ok: true, placement: "tabs" });
+  assert.deepEqual(normalizeWorkerPlacement("spaces"), { ok: true, placement: "spaces" });
+  for (const bad of ["Spaces", "space", "", 1, true, {}]) assert.equal(normalizeWorkerPlacement(bad).ok, false);
+  const base = { approvedByUser: true, tasks: [{ id: "a", request: "r", write_scope: ["a.js"] }] };
+  assert.equal(validatePlan(base).ok, true);
+  assert.equal(validatePlan({ ...base, workerPlacement: "spaces" }).plan.workerPlacement, "spaces");
+  const bad = validatePlan({ ...base, workerPlacement: "windows" });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /workerPlacement "windows" must be "tabs" or "spaces"/);
+});
+
+test("taskWorkerPlacement: the stored value, else spaces for tasks launched before the field", () => {
+  assert.equal(taskWorkerPlacement({ workerPlacement: "tabs" }), "tabs");
+  assert.equal(taskWorkerPlacement({ workerPlacement: "spaces" }), "spaces");
+  assert.equal(taskWorkerPlacement({}), "spaces");
+  assert.equal(taskWorkerPlacement({ workerPlacement: "bogus" }), "spaces");
+  assert.equal(taskWorkerPlacement(null), "spaces");
+});
+
+test("workerLaunchTarget: same-checkout tabs are unchanged", () => {
+  const r = "run", k = "task";
+  assert.deepEqual(workerLaunchTarget({ isolation: "tabs", runSpace: r, runSpaceAlive: true }), { kind: "tab", space: r });
+  assert.deepEqual(workerLaunchTarget({ isolation: "tabs", runSpace: r, taskSpace: k, runSpaceAlive: true, taskSpaceAlive: true }), { kind: "tab", space: k });
+  assert.deepEqual(workerLaunchTarget({ isolation: "tabs", runSpace: r, taskSpace: k, taskSpaceAlive: false }), { kind: "tab", space: r });
+  // Placement never applies to same-checkout workers.
+  assert.deepEqual(workerLaunchTarget({ isolation: "tabs", placement: "spaces", runSpace: r }), { kind: "tab", space: r });
+});
+
+test("workerLaunchTarget: worktree workers placed as tabs use the run's space, then the task's, then a new space", () => {
+  const r = "run", k = "task";
+  for (const placement of ["tabs", undefined]) {
+    const iso = { isolation: "worktrees", placement };
+    assert.deepEqual(workerLaunchTarget({ ...iso, runSpace: r, runSpaceAlive: true }), { kind: "tab", space: r });
+    assert.deepEqual(workerLaunchTarget({ ...iso, runSpace: r, taskSpace: k, runSpaceAlive: true, taskSpaceAlive: true }), { kind: "tab", space: r });
+    assert.deepEqual(workerLaunchTarget({ ...iso, runSpace: r, taskSpace: k, runSpaceAlive: false, taskSpaceAlive: true }), { kind: "tab", space: k });
+    assert.deepEqual(workerLaunchTarget({ ...iso, runSpace: r, taskSpace: k }), { kind: "space", space: null });
+    assert.deepEqual(workerLaunchTarget({ ...iso, runSpace: null, runSpaceAlive: true }), { kind: "space", space: null });
+  }
+});
+
+test("workerLaunchTarget: worktree workers placed as spaces get a new space unless their old one is open", () => {
+  const r = "run", k = "task", iso = { isolation: "worktrees", placement: "spaces" };
+  assert.deepEqual(workerLaunchTarget({ ...iso, runSpace: r, runSpaceAlive: true }), { kind: "space", space: null });
+  assert.deepEqual(workerLaunchTarget({ ...iso, runSpace: r, taskSpace: k, runSpaceAlive: true, taskSpaceAlive: true }), { kind: "tab", space: k });
+  assert.deepEqual(workerLaunchTarget({ ...iso, runSpace: r, taskSpace: k, runSpaceAlive: true, taskSpaceAlive: false }), { kind: "space", space: null });
+  assert.deepEqual(workerLaunchTarget(), { kind: "space", space: null });
+});
+
+test("argvForTask: codex effort applies without a model; other harnesses ignore effort", () => {
+  assert.deepEqual(argvForTask({ key: "codex" }, { effort: "high" }), ["codex", "-c", "model_reasoning_effort=high"]);
+  assert.deepEqual(argvForTask({ key: "codex", run: ["codex", "--no-daemon"] }, { effort: "high" }), ["codex", "--no-daemon", "-c", "model_reasoning_effort=high"]);
+  assert.deepEqual(argvForTask({ key: "codex" }, { model: "", effort: "low" }), ["codex", "-c", "model_reasoning_effort=low"]);
+  assert.deepEqual(argvForTask({ key: "codex" }, { model: "bad model", effort: "medium" }), ["codex", "-c", "model_reasoning_effort=medium"]);
+  assert.deepEqual(argvForTask({ key: "codex" }, { effort: "extreme" }), ["codex"]);
+  assert.deepEqual(argvForTask({ key: "codex" }, { model: "gpt-5-codex", effort: "high" }), ["codex", "-m", "gpt-5-codex", "-c", "model_reasoning_effort=high"]);
+  assert.deepEqual(argvForTask({ key: "claude" }, { effort: "high" }), ["claude"]);
+  assert.deepEqual(argvForTask({ key: "agy" }, { effort: "high" }), ["agy", "-i"]);
+  assert.deepEqual(effortArgsFor("codex", " HIGH "), ["-c", "model_reasoning_effort=high"]);
+  assert.deepEqual(effortArgsFor("claude", "high"), []);
 });
