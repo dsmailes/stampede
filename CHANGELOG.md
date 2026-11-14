@@ -8,7 +8,9 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 - Recognize already-dispatched plan markers before reading their files and show the "marker launched" status.
 - Reopen or focus a live run dashboard with the setup view's "Show dashboard" button.
-- Round 10 dispatch, relaunch, and worktree improvements (pending merge).
+- Relaunch a failed, blocked or vanished task from the Herdr dashboard in its existing worktree and branch.
+- Opt-in plan field `"concurrent": true` to dispatch alongside running workers when using worktrees and the write scopes do not overlap.
+- Optional plan field `"base"` to choose the branch new worktrees start from.
 - Configure a default model for each worker harness in the Herdr setup view.
 - Detect provider usage and quota limits from worker terminal screens, show reset estimates, and offer controlled same-worktree failover to another harness.
 - Set a plan-level `repo` for worker execution when the Leader starts outside a repository.
@@ -17,6 +19,9 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 ### Changed
 
 - Resolve relative `@path` markers from the Leader's folder before the run's repository.
+- Capture a plan file when its marker is first seen; a file edited afterwards is refused until the marker is printed again.
+- The dashboard header names the worker a pending plan is waiting for and since when.
+- The Leader prompt explains that worktrees start from the checked-out branch (or `base`), so uncommitted work is not visible to workers.
 - Choose a model and, for Codex, reasoning effort per task; select ordered fallback harnesses for each task.
 - Persist task model, effort, and fallback settings in SQLite schema v3 so they survive coordinator restarts.
 - Resolve worker and failover worktrees from the plan repository, with checks that prevent workers from starting in the home folder or outside a Git repository.
@@ -24,6 +29,8 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ### Fixed
 
+- A pending plan marker that could not be read is no longer dropped silently; the dashboard issue stays until a new marker appears or a plan launches.
+- A worker whose terminal is gone no longer counts as running and blocks the next plan.
 - Resolve the Leader's working folder correctly when starting or adopting a run.
 - Preserve plan markers when terminal output wraps or scrolls, retry candidate paths, and report screen-only reads and stalled polling clearly.
 - Keep fallback harness selection scoped to the task being scheduled.
