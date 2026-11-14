@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { mkdtemp, mkdir, writeFile, realpath } from "node:fs/promises";
 import {
+  matchLaunchedWorker,
+  comparableFolder,
   extractPlanMarker,
   resolvePlanFile,
   cleanPlanRef,
@@ -642,4 +644,58 @@ test("argvForTask: codex effort applies without a model; other harnesses ignore 
   assert.deepEqual(argvForTask({ key: "agy" }, { effort: "high" }), ["agy", "-i"]);
   assert.deepEqual(effortArgsFor("codex", " HIGH "), ["-c", "model_reasoning_effort=high"]);
   assert.deepEqual(effortArgsFor("claude", "high"), []);
+});
+
+const launchSpaces = [
+  { id: "s1", tabs: [{ id: "t1", name: "a (claude)" }, { id: "t2", name: "b (codex)" }] },
+  { id: "s2", tabs: [{ id: "t9", name: "a (claude)" }] },
+];
+const launchTerms = [
+  { terminal: "w9", tab: "t9", cwd: "/wt/a", state: "live" },
+  { terminal: "w1", tab: "t1", cwd: "/wt/a", state: "live" },
+  { terminal: "w2", tab: "t2", cwd: "/wt/b", state: "live" },
+];
+
+test("matchLaunchedWorker: matches by tab name and folder", () => {
+  assert.deepEqual(matchLaunchedWorker({ spaces: launchSpaces, terminals: launchTerms, tabName: "b (codex)", folder: "/wt/b" }), { terminal: "w2", tabId: "t2", spaceId: "s1" });
+  assert.equal(matchLaunchedWorker({ spaces: launchSpaces, terminals: launchTerms, tabName: "b (codex)", folder: "/wt/a" }), null);
+  // `address` (terminals()) works as well as `terminal` (panes()).
+  const terms = [{ address: "w2", tab: "t2", cwd: "/wt/b" }];
+  assert.deepEqual(matchLaunchedWorker({ spaces: launchSpaces, terminals: terms, tabName: "b (codex)", folder: "/wt/b" }), { terminal: "w2", tabId: "t2", spaceId: "s1" });
+});
+
+test("matchLaunchedWorker: the same tab name in another space is ignored when spaceId is given", () => {
+  assert.deepEqual(matchLaunchedWorker({ spaces: launchSpaces, terminals: launchTerms, tabName: "a (claude)", folder: "/wt/a", spaceId: "s1" }), { terminal: "w1", tabId: "t1", spaceId: "s1" });
+  assert.deepEqual(matchLaunchedWorker({ spaces: launchSpaces, terminals: launchTerms, tabName: "a (claude)", folder: "/wt/a", spaceId: "s2" }), { terminal: "w9", tabId: "t9", spaceId: "s2" });
+  assert.equal(matchLaunchedWorker({ spaces: launchSpaces, terminals: launchTerms, tabName: "a (claude)", folder: "/wt/a", spaceId: "s3" }), null);
+});
+
+test("matchLaunchedWorker: claimed and ended terminals are skipped", () => {
+  assert.deepEqual(matchLaunchedWorker({ spaces: launchSpaces, terminals: launchTerms, tabName: "a (claude)", folder: "/wt/a", claimed: ["w9"] }), { terminal: "w1", tabId: "t1", spaceId: "s1" });
+  assert.equal(matchLaunchedWorker({ spaces: launchSpaces, terminals: launchTerms, tabName: "a (claude)", folder: "/wt/a", claimed: new Set(["w9", "w1"]) }), null);
+  const ended = [{ terminal: "w2", tab: "t2", cwd: "/wt/b", state: "finished" }];
+  assert.equal(matchLaunchedWorker({ spaces: launchSpaces, terminals: ended, tabName: "b (codex)", folder: "/wt/b" }), null);
+});
+
+test("matchLaunchedWorker: trailing slash and realpath-equal folder forms match", () => {
+  const args = { spaces: launchSpaces, tabName: "b (codex)" };
+  assert.ok(matchLaunchedWorker({ ...args, terminals: [{ terminal: "w2", tab: "t2", cwd: "/wt/b/" }], folder: "/wt/b" }));
+  assert.ok(matchLaunchedWorker({ ...args, terminals: [{ terminal: "w2", tab: "t2", cwd: "/wt/b" }], folder: "/wt//b/" }));
+  assert.ok(matchLaunchedWorker({ ...args, terminals: [{ terminal: "w2", tab: "t2", cwd: "/private/tmp/x" }], folder: "/tmp/x" }));
+  assert.ok(matchLaunchedWorker({ ...args, terminals: [{ terminal: "w2", tab: "t2", cwd: "/wt/./c/../b" }], folder: "/wt/b" }));
+  // A worker that moved into a subfolder still belongs to its worktree.
+  assert.ok(matchLaunchedWorker({ ...args, terminals: [{ terminal: "w2", tab: "t2", cwd: "/wt/b/src" }], folder: "/wt/b" }));
+  assert.equal(matchLaunchedWorker({ ...args, terminals: [{ terminal: "w2", tab: "t2", cwd: "/wt/bb" }], folder: "/wt/b" }), null);
+  const realpath = (p) => (p === "/link/b" ? "/wt/b" : p);
+  assert.ok(matchLaunchedWorker({ ...args, terminals: [{ terminal: "w2", tab: "t2", cwd: "/wt/b" }], folder: "/link/b", realpath }));
+  assert.equal(comparableFolder("/var/x/"), "/var/x");
+  assert.equal(comparableFolder(""), null);
+});
+
+test("matchLaunchedWorker: no match returns null", () => {
+  assert.equal(matchLaunchedWorker({ spaces: launchSpaces, terminals: launchTerms, tabName: "zzz", folder: "/wt/a" }), null);
+  assert.equal(matchLaunchedWorker({ spaces: launchSpaces, terminals: [], tabName: "a (claude)", folder: "/wt/a" }), null);
+  assert.equal(matchLaunchedWorker({ spaces: launchSpaces, terminals: [{ terminal: "w1", tab: "t1", cwd: null }], tabName: "a (claude)", folder: "/wt/a" }), null);
+  assert.equal(matchLaunchedWorker({ spaces: launchSpaces, terminals: launchTerms, tabName: "a (claude)", folder: "" }), null);
+  assert.equal(matchLaunchedWorker(), null);
 });

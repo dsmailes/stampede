@@ -54,6 +54,7 @@ import {
   normalizeWorkerPlacement,
   taskWorkerPlacement,
   workerLaunchTarget,
+  matchLaunchedWorker,
 } from "./lib/plan.js";
 import { resolveWorkerRepo, isHomeFolder } from "./lib/worker-folder.js";
 import {
@@ -99,6 +100,14 @@ function withTimeout(cx, promise, what, ms = IO_TIMEOUT_MS) {
   timeout.catch(() => {});
   return Promise.race([promise, timeout]);
 }
+
+// After tab.new / space.new without ids: look the worker up every 500 ms for up to ~10 s.
+const LAUNCH_ID_RETRY_MS = 500;
+const LAUNCH_ID_RETRIES = 20;
+// A task with null ids launched this recently counts as running (its terminal may not be listed yet).
+const LAUNCH_GRACE_MS = 60_000;
+// Repair of tasks with null ids on poll: at most once per this long per run.
+const ID_REPAIR_INTERVAL_MS = 10_000;
 
 function isLivePhase(phase) {
   return phase === "planning" || phase === "running";
@@ -468,6 +477,8 @@ export default class StampedeMod extends View {
     // Usage-limit watch (dashboard only), keyed by `${runId}:${taskId}` / `${runId}:leader`.
     this.limitCache = {}; // { at, pending }
     this.switching = new Set();
+    // Last null-id repair per run (ms), see repairWorkerIds.
+    this.idRepairAt = new Map();
 
     this.goalText = "";
     this.goalInput = InputState.new({
@@ -1010,6 +1021,7 @@ export default class StampedeMod extends View {
    */
   isTaskRunning(r, task) {
     if (!task || task.launchError) return false;
+    if (this.launchPending(r, task)) return true;
     const live = this.findWorkerLiveStatus(r, task);
     if (!live?.terminal || live.status !== "working") return false;
     const ag = (typeof agents === "function" ? agents() : []).find((a) => a.address === live.terminal);
@@ -1052,6 +1064,23 @@ export default class StampedeMod extends View {
       } catch (e) {
         warn("usage-limit watch failed:", String(e));
       }
+    }
+    let repaired = false;
+    for (const r of runs) {
+      try {
+        if (this.repairWorkerIds(r)) repaired = true;
+      } catch (e) {
+        warn(`worker id repair of run ${r?.id} failed:`, String(e));
+      }
+    }
+    if (repaired) {
+      try {
+        runs = pollableRuns(store);
+      } catch (e) {
+        warn("could not list runs:", String(e));
+        return;
+      }
+      cx.notify();
     }
     for (const r of runs) {
       try {
@@ -1730,6 +1759,7 @@ export default class StampedeMod extends View {
           task.tabId = res?.tab ?? null;
           task.terminal = res?.terminal ?? null;
           task.spaceId = res?.space ?? updated.spaceId ?? null;
+          task.launchedAt = Date.now();
         } else {
           const slug = task.branch.replace(/[^A-Za-z0-9._-]+/g, "-");
           const wtPath = `${userHome}/.herdr/worktrees/${updated.repoName}/${slug}`;
@@ -1781,6 +1811,7 @@ export default class StampedeMod extends View {
           task.tabId = res?.tab ?? null;
           task.terminal = res?.terminal ?? null;
           task.spaceId = res?.space ?? (target.kind === "tab" ? target.space : null) ?? null;
+          task.launchedAt = Date.now();
         }
       }
       // Merge the launched task details into the latest record (other fields, and carried rows, may have moved on).
@@ -1791,6 +1822,11 @@ export default class StampedeMod extends View {
         ...latest,
         tasks: [...(latest.tasks ?? []).map((t) => launchedById.get(t.id) ?? t), ...newTasks.filter((t) => !latestIds.has(t.id))],
       });
+      // tab.new / space.new may not report the ids: find the workers by tab name and folder.
+      for (const task of newTasks) {
+        if (task.launchError || (task.terminal && task.tabId && task.spaceId)) continue;
+        this.resolveLaunchedWorker(runId, task.id, cx);
+      }
 
       const launched = newTasks.length - launchFailures.length;
       notify({
@@ -2146,6 +2182,136 @@ export default class StampedeMod extends View {
     return typeof task?.sameCheckout === "boolean" ? task.sameCheckout : Boolean(r?.sameCheckout);
   }
 
+  /** Terminals shown in panes, with their tab, folder and core state (terminals()). */
+  workerTerminalList() {
+    const core = new Map();
+    for (const t of typeof terminals === "function" ? terminals() : []) {
+      const addr = t?.address ?? t?.id;
+      if (addr) core.set(addr, t);
+    }
+    return panes()
+      .filter((p) => p?.terminal)
+      .map((p) => {
+        const c = core.get(p.terminal);
+        return { terminal: p.terminal, tab: p.tab, cwd: p.cwd ?? c?.cwd ?? null, state: c?.state ?? null };
+      });
+  }
+
+  /** Terminals other tasks of this run (and its Leader) already own, plus `extra`. */
+  claimedTerminals(r, taskId, extra = []) {
+    const out = new Set(extra.filter(Boolean));
+    for (const t of r?.tasks ?? []) if (t.id !== taskId && t.terminal) out.add(t.terminal);
+    if (r?.leaderTerminal) out.add(r.leaderTerminal);
+    return out;
+  }
+
+  /** When the task's worker was last opened (dispatch, relaunch or failover), or null. */
+  taskLaunchedAt(task) {
+    const times = [task?.launchedAt, task?.relaunchedAt, task?.switchedAt].filter((n) => typeof n === "number");
+    return times.length ? Math.max(...times) : null;
+  }
+
+  /** The live worker a launched task's tab name and folder point at: { terminal, tabId, spaceId } | null. */
+  lookupWorkerIds(r, task, exclude = []) {
+    const folder = this.failoverFolder(r, task);
+    if (!task?.tabName || !folder) return null;
+    return matchLaunchedWorker({
+      spaces: spaces(),
+      terminals: this.workerTerminalList(),
+      tabName: task.tabName,
+      folder,
+      spaceId: task.spaceId ?? null,
+      tabId: task.tabId ?? null,
+      claimed: this.claimedTerminals(r, task.id, exclude),
+    });
+  }
+
+  /** Fills a task's missing tab/space ids from the panes of its known terminal. */
+  idsFromTerminal(terminal) {
+    const pane = panes().find((p) => p.terminal === terminal);
+    if (!pane?.tab) return null;
+    const space = spaces().find((s) => (s.tabs ?? []).some((t) => t.id === pane.tab));
+    return { terminal, tabId: pane.tab, spaceId: space?.id ?? null };
+  }
+
+  /**
+   * One lookup of a task's missing ids; writes only the missing ids. Returns true when the task's
+   * terminal is (now) known. Never launches, closes or messages anything.
+   */
+  fillWorkerIds(runId, taskId, exclude = []) {
+    const r = getRun(store, runId);
+    const task = (r?.tasks ?? []).find((x) => x.id === taskId);
+    if (!r || !task || task.launchError) return true;
+    if (task.terminal && task.tabId && task.spaceId) return true;
+    const found = task.terminal ? this.idsFromTerminal(task.terminal) : this.lookupWorkerIds(r, task, exclude);
+    if (!found) return Boolean(task.terminal);
+    this.updateTask(runId, taskId, (x) => ({
+      ...x,
+      terminal: x.terminal ?? found.terminal,
+      tabId: x.tabId ?? found.tabId ?? null,
+      spaceId: x.spaceId ?? found.spaceId ?? null,
+    }));
+    return true;
+  }
+
+  /**
+   * After a tab.new / space.new that did not report every id: retries the lookup (cx timers) until
+   * the terminal shows up, else warns. `exclude`: the task's previous terminals (relaunch/failover).
+   */
+  resolveLaunchedWorker(runId, taskId, cx, exclude = [], launchedAt = null, attempt = 0) {
+    const task = (getRun(store, runId)?.tasks ?? []).find((x) => x.id === taskId);
+    if (!task) return;
+    const stamp = launchedAt ?? this.taskLaunchedAt(task);
+    // A newer launch of this task has its own lookup.
+    if (attempt > 0 && this.taskLaunchedAt(task) !== stamp) return;
+    let done = false;
+    try {
+      done = this.fillWorkerIds(runId, taskId, exclude);
+    } catch (e) {
+      warn(`run ${runId} task ${taskId}: worker id lookup failed:`, String(e));
+    }
+    if (done) {
+      if (attempt > 0) cx.notify();
+      return;
+    }
+    if (attempt >= LAUNCH_ID_RETRIES) {
+      warn(`run ${runId} task ${taskId}: no terminal found for tab "${task.tabName}" after ${Math.round((LAUNCH_ID_RETRIES * LAUNCH_ID_RETRY_MS) / 1000)} s; its ids stay unknown.`);
+      return;
+    }
+    cx.timer.after(LAUNCH_ID_RETRY_MS, (cx) => this.resolveLaunchedWorker(runId, taskId, cx, exclude, stamp, attempt + 1));
+  }
+
+  /** Heals tasks of a live run whose terminal was never recorded (at most once per 10 s per run). */
+  repairWorkerIds(r) {
+    if (!r || !isLivePhase(r.phase)) return false;
+    const now = Date.now();
+    if (now - (this.idRepairAt.get(r.id) ?? 0) < ID_REPAIR_INTERVAL_MS) return false;
+    const missing = (r.tasks ?? []).filter((t) => !t.terminal && !t.launchError && !t.merged && (t.tabName || t.worktree));
+    if (!missing.length) return false;
+    this.idRepairAt.set(r.id, now);
+    let changed = false;
+    for (const t of missing) {
+      const before = (getRun(store, r.id)?.tasks ?? []).find((x) => x.id === t.id);
+      if (this.fillWorkerIds(r.id, t.id) && !before?.terminal) changed = true;
+    }
+    return changed;
+  }
+
+  /**
+   * A task whose ids are not known yet but which may well be running: launched under 60 s ago, or
+   * its tab name + folder match a live terminal. Counts as running and never offers Relaunch.
+   */
+  launchPending(r, task) {
+    if (!task || task.terminal || task.launchError) return false;
+    const at = this.taskLaunchedAt(task);
+    if (at != null && Date.now() - at < LAUNCH_GRACE_MS) return true;
+    try {
+      return Boolean(this.lookupWorkerIds(r, task));
+    } catch {
+      return false;
+    }
+  }
+
   /** Sync part of the worker-folder rule for a replacement; null when the folder may be used. */
   failoverFolderIssue(r, task) {
     if (task.launchError) return task.launchError;
@@ -2241,6 +2407,9 @@ export default class StampedeMod extends View {
             switchedAt: Date.now(),
           };
         });
+        if (!(res?.tab && res?.terminal && res?.space)) {
+          this.resolveLaunchedWorker(runId, taskId, cx, [task.terminal, live?.terminal]);
+        }
         delete this.trustCache[key];
         delete this.blockState[key];
         delete this.limitCache[key];
@@ -2260,8 +2429,9 @@ export default class StampedeMod extends View {
   }
 
   /** The dashboard offers Relaunch for a failed/blocked task or one whose terminal is gone, never a working one. */
-  canRelaunch(st, task) {
+  canRelaunch(st, task, r = null) {
     if (st === "working") return false;
+    if (r && this.launchPending(r, task)) return false;
     return st === "blocked" || st === "gone" || st === "failed" || Boolean(task?.launchError);
   }
 
@@ -2304,7 +2474,7 @@ export default class StampedeMod extends View {
     const task = (r?.tasks ?? []).find((x) => x.id === taskId);
     if (!r || !task || !isLivePhase(r.phase)) return;
     const live = this.findWorkerLiveStatus(r, task);
-    if (live?.terminal && live.status === "working") {
+    if ((live?.terminal && live.status === "working") || this.launchPending(r, task)) {
       this.updateTask(runId, taskId, (x) => ({ ...x, relaunchIssue: "still working; not relaunched" }));
       cx.notify();
       return;
@@ -2346,7 +2516,7 @@ export default class StampedeMod extends View {
         const latestRun = getRun(store, runId) ?? r;
         const latestTask = (latestRun.tasks ?? []).find((x) => x.id === taskId) ?? task;
         const now = this.findWorkerLiveStatus(latestRun, latestTask);
-        if (now?.terminal && now.status === "working") {
+        if ((now?.terminal && now.status === "working") || this.launchPending(latestRun, latestTask)) {
           this.updateTask(runId, taskId, (x) => ({ ...x, relaunchIssue: "still working; not relaunched" }));
           return;
         }
@@ -2401,6 +2571,9 @@ export default class StampedeMod extends View {
             relaunchedAt: Date.now(),
           };
         });
+        if (!(res?.tab && res?.terminal && res?.space)) {
+          this.resolveLaunchedWorker(runId, taskId, cx, [now?.terminal, latestTask.terminal]);
+        }
         delete this.trustCache[key];
         delete this.blockState[key];
         delete this.limitCache[key];
@@ -2769,7 +2942,7 @@ export default class StampedeMod extends View {
                       const st = task.launchError ? "blocked" : (live?.status ?? "unknown");
                       const relaunchKey = `${activeRun.id}:${task.id}`;
                       const relaunching = this.switching.has(relaunchKey);
-                      const relaunchable = isLivePhase(activeRun.phase) && !relaunching && this.canRelaunch(st, task);
+                      const relaunchable = isLivePhase(activeRun.phase) && !relaunching && this.canRelaunch(st, task, activeRun);
                       const badgeColor =
                         st === "working"
                           ? t.working
