@@ -248,7 +248,7 @@ The Herdr GPUI mod (`Cmd+Shift+S`) provides visual controls for model selection 
      - A task whose terminal still exists and is actively working cannot be relaunched. Standard folder-trust rules apply.
 
 7. **Detailed Worker Wait Status & Persistent Marker Issues:**
-   - **Worker hold explanation:** When dispatch or polling is held by running workers, the dashboard header indicates which task is running and since when: `"waiting: <task> working since HH:MM"` (or `"waiting: <task> +N"` if multiple workers are running). A task whose terminal no longer exists or whose agent status is not "working" never counts as running, preventing phantom worker holds.
+   - **Worker hold explanation:** When dispatch or polling is held by running workers, the dashboard header indicates which task is running and since when: `"waiting: <task> working since HH:MM"` (or `"waiting: <task> +N working since HH:MM"` if several workers are running). A task whose terminal no longer exists or whose agent status is not "working" never counts as running, preventing phantom worker holds.
    - **Concurrent hold reasons:** If a plan with `"concurrent": true` is held, the header states why: `"waiting: write scope overlaps <task>"` or `"waiting: concurrent needs worktrees"`.
    - **Persistent marker issues:** When a marker is unreadable, points to a changed plan file, has an invalid repo or base branch, or is dropped for any other reason, Stampede records the issue in `run.markerIssue`. An unreadable or dropped marker issue **stays visible** on the dashboard even when the marker line scrolls off the visible terminal screen during subsequent reads, remaining until a new marker is posted or a dispatch succeeds. Notifications continue to fire once per issue key.
 
@@ -320,7 +320,7 @@ Harness names are case-insensitive, and `antigravity` is accepted as an alias fo
   - **Check the dashboard header labels:** The coordinator header displays real-time read and dispatch states after "last read":
     - `"screen only, Leader working"`: Herdr is reading only the visible screen because the Leader is actively running. Stampede will dispatch pending markers or read full history once the Leader pauses.
     - `"waiting: <reason>"`: Polling is temporarily deferred. Explanations include:
-      - `"waiting: <task> working since HH:MM"` (or `<task> +N`): Held by active workers from a previous round.
+      - `"waiting: <task> working since HH:MM"` (or `<task> +N working since HH:MM`): Held by active workers from a previous round.
       - `"waiting: write scope overlaps <task>"`: A plan with `"concurrent": true` is waiting because its task write scope overlaps a still-running task.
       - `"waiting: concurrent needs worktrees"`: A plan with `"concurrent": true` requires `"worktrees"` isolation.
       - `"waiting: dispatching"`: A dispatch operation is currently in progress.

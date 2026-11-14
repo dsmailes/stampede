@@ -201,7 +201,7 @@ The Stampede Herdr GPUI mod (`herdr-app/mods/stampede/main.js`, opened with `Cmd
    The coordinator header displays live monitoring status after the "last read" timestamp:
    - `"screen only, Leader working"`: Herdr is reading visible screen output while the Leader is active.
    - `"waiting: <reason>"`: Polling is temporarily waiting on active operations:
-     - `"waiting: <task> working since HH:MM"` (or `<task> +N`): Held by active workers from a previous round. Dead terminals or agents not in "working" status do not count as running.
+     - `"waiting: <task> working since HH:MM"` (or `<task> +N working since HH:MM`): Held by active workers from a previous round. Dead terminals or agents not in "working" status do not count as running.
      - `"waiting: write scope overlaps <task>"`: A plan with `"concurrent": true` is held because its task write scope overlaps a still-running task.
      - `"waiting: concurrent needs worktrees"`: A plan with `"concurrent": true` requires `"worktrees"` isolation mode.
      - `"waiting: dispatching"`: A dispatch operation is currently in progress.
