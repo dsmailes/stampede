@@ -4,6 +4,8 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-14
+
 ### Added
 
 - Recognize already-dispatched plan markers before reading their files and show the "marker launched" status.
@@ -44,3 +46,6 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 - Provide a CLI/TUI coordinator and a native Herdr.app mod with setup, sign-in, and live run dashboards.
 - Persist task contracts and leases in SQLite, with dependency scheduling, status reporting, crash recovery, and rate-limit cooldowns.
 - Support project initialization, harness discovery, and configurable integration validation commands.
+
+[Unreleased]: https://github.com/dsmailes/stampede/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/dsmailes/stampede/releases/tag/v0.2.0
