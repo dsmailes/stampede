@@ -123,6 +123,20 @@ A plan may set an optional top-level `"isolation"` field. When present, it overr
 
 This field replaces the old detection based on request wording (such as "in this same checkout" or "do not commit"). Stampede no longer guesses isolation from task text.
 
+### Worker Placement (`workerPlacement` plan field)
+
+A plan may set an optional top-level `"workerPlacement"` string field (`"tabs"` or `"spaces"`) controlling how worktree workers open in Herdr:
+
+- `"tabs"` (the default): worktree workers open as separate tabs inside the run's / Leader's space, each running in its own task worktree folder. This avoids cluttering the Herdr sidebar with multiple one-off spaces. If the Leader's space is no longer open when dispatching, Stampede falls back to opening a dedicated space and warns.
+- `"spaces"`: worktree workers each open in their own dedicated Herdr space (one space per worktree).
+
+Unknown values cause a plan validation issue. The placement is stored per task at dispatch time so that relaunching a task preserves its initial placement:
+- For `"tabs"`: reopens as a tab in the run's space if still alive, else in the task's prior space if alive, else falls back to a new space.
+- For `"spaces"`: reopens in a dedicated space.
+
+> [!NOTE]
+> Same-checkout isolation (`"isolation": "tabs"`) always runs workers as tabs in the run's space regardless of `workerPlacement`.
+
 ### Worktree Base Branch (`base` plan field)
 
 A plan may set an optional top-level `"base"` string field specifying the local branch that worker worktrees branch from:
@@ -159,7 +173,7 @@ When a file marker is used (e.g. `@.stampede/plan-<planId>.json`):
 Each task in a plan can optionally specify model selection, reasoning effort, and fallback harnesses:
 
 - **`model`** *(optional string)*: Model ID or alias for the task's assigned harness (e.g. `sonnet`, `opus`, `haiku`, `gpt-5-codex`, `gpt-5`). Must match `/^[A-Za-z0-9._:\/-]{1,80}$/` (1 to 80 characters, alphanumeric plus `._:/-`, no spaces or shell metacharacters). When omitted or empty, the harness default (or run-level default) is used. Invalid values cause plan validation errors.
-- **`effort`** *(optional string, Codex only)*: Reasoning effort level, one of `"low"`, `"medium"`, or `"high"`. Ignored for other harnesses.
+- **`effort`** *(optional string, Codex only)*: Reasoning effort level, one of `"low"`, `"medium"`, or `"high"`. Applies to Codex whether or not an explicit `model` is specified; when `model` is omitted, Codex launches with `-c model_reasoning_effort=<effort>` using its default model. Ignored for other harnesses.
 - **`fallback`** *(optional array of strings)*: Ordered list of alternative harnesses to try if the preferred harness hits a usage or quota limit (e.g. `["codex", "agy"]`). Harness aliases are normalized (`antigravity` → `agy`), with duplicates and the preferred harness itself automatically removed.
 
 #### Single-Line Inline Marker Example
@@ -195,9 +209,11 @@ When launching a worker agent, Stampede translates the configured model and effo
 | Harness | Normalized Kind | Model Flags | Reasoning Effort Flags | Example Arguments |
 |---|---|---|---|---|
 | **Claude Code** | `claude` | `--model <model>` | N/A | `--model sonnet` |
-| **Codex CLI** | `codex` | `-m <model>` | `-c model_reasoning_effort=<effort>` | `-m gpt-5-codex -c model_reasoning_effort=high` |
+| **Codex CLI** | `codex` | `-m <model>` | `-c model_reasoning_effort=<effort>` | `-m gpt-5-codex -c model_reasoning_effort=high` *(or `-c model_reasoning_effort=high` without `-m`)* |
 | **Antigravity CLI** | `agy` (alias `antigravity`) | `--model <model>` | N/A (placed before `-i`) | `--model gemini-3.8-flash` |
 | **Other harnesses** | Any other kind | None (warning surfaced) | N/A | *(launches with default harness flags)* |
+
+- **Codex reasoning effort without model:** When `effort` is specified for a Codex task without setting `model`, Stampede passes `-c model_reasoning_effort=<effort>` directly, allowing Codex to run with its default model and the requested reasoning effort.
 
 > [!IMPORTANT]
 > **Fallback harnesses never inherit the original model.** Model names and reasoning parameters are provider-specific. When a task switches to a fallback harness (such as failing over from `claude` with `sonnet` to `codex`), Stampede strips the previous `model` and `effort` (`model: undefined, effort: undefined`) so the fallback agent starts cleanly on its own default configuration.
@@ -241,7 +257,7 @@ The Herdr GPUI mod (`Cmd+Shift+S`) provides visual controls for model selection 
 6. **Task Relaunch ("Relaunch" Action):**
    - On the live coordinator dashboard, any task row whose status is `failed` or `blocked`, or whose worker terminal is no longer open (e.g. terminal exited, closed, or died due to OS errors such as macOS EPERM on external volumes), displays a **Relaunch** action button.
    - Clicking **Relaunch**:
-     - Opens a fresh worker terminal for the same task with the same harness (or its current failover harness), model, and reasoning effort.
+     - Opens a fresh worker terminal for the same task with the same harness (or its current failover harness), model, and reasoning effort, preserving the task's original `workerPlacement` (opening as a tab in the run's space if alive, else the task's previous space if alive, else a new space).
      - Operates in the same worktree and branch if they still exist (or recreates the worktree from the task branch if it was removed).
      - Supplies the original task request plus a resumption instruction: `"This is a relaunch of task <id>; check git status and the branch log before starting."`
      - Updates the task row in the dashboard (assigns the new terminal, increments `relaunchCount`, and records `relaunchedAt`).
@@ -266,9 +282,9 @@ The Herdr GPUI mod (`Cmd+Shift+S`) provides visual controls for model selection 
 - **Native Herdr.app GPUI Dialog ([`herdr-app/mods/stampede/main.js`](herdr-app/mods/stampede/main.js)):** Visual harness discovery via `knownAgents()`, 1-click sign-in tabs, persistent Leader/Worker selection, automatic `STAMPEDE_PLAN_<token>:` detection via `hc read`, and parallel worktree space creation.
 - **Interactive Terminal Console (`start` / `console` / `login`):** Full terminal setup and sign-in flow for `herdr` TUI and CLI sessions ([`src/console.ts`](src/console.ts)).
 - **Worktree-Isolated Concurrent Execution (`run`):** Runs parallel worker harnesses in isolated worktrees on dedicated `stampede/<task-id>` branches pinned to the checked-out branch or `--base`. Supports opt-in concurrent plan execution (`"concurrent": true`) across rounds with disjoint write scopes.
-- **Task Relaunch & Resumption:** 1-click **Relaunch** action on the coordinator dashboard restarts failed, blocked, or terminated workers in their existing worktree and branch with preserved model and effort settings.
+- **Task Relaunch & Resumption:** 1-click **Relaunch** action on the coordinator dashboard restarts failed, blocked, or terminated workers in their existing worktree and branch with preserved model, effort, and worker placement settings.
 - **Plan File Snapshotting & Integrity:** Hashes plan files upon discovery to ensure post-approval edits require explicit marker re-emission before dispatch.
-- **Per-Task Model Selection & Reasoning Effort:** Configurable models and reasoning parameters per task (`claude --model`, `codex -m / -c model_reasoning_effort`, `agy --model`) with UI presets in the setup dialog and plan-level overrides.
+- **Per-Task Model Selection & Reasoning Effort:** Configurable models and reasoning parameters per task (`claude --model`, `codex -m / -c model_reasoning_effort`, `agy --model`) with UI presets in the setup dialog and plan-level overrides. Codex reasoning effort applies even when `model` is omitted.
 - **Active Usage-Limit Detection & Safe Failover:** Non-intrusive terminal reading detects provider quota exhaustion and rate limits, highlights affected workers, alerts with parsed reset times, and coordinates clean same-worktree failover (capped at 2 switches per task).
 - **Git Ground-Truth Verification:** Never trusts worker self-reports alone; verifies commit ancestry, clean working tree, and `write_scope` boundaries before marking any task `verified`.
 - **Safe Serial Integration (`integrate`):** Merges verified branches in topological order inside an isolated integration worktree onto `stampede/integration` and enforces allowlisted argv-only validation commands (`shell: false`).
@@ -337,7 +353,7 @@ Harness names are case-insensitive, and `antigravity` is accepted as an alias fo
 ### Worker terminal exited or died (macOS EPERM / crash)
 
 - **Cause:** A worker terminal crashed, closed, or terminated unexpectedly (for example, due to OS file permission errors like macOS EPERM on external volumes or terminal exit).
-- **Fix:** On the coordinator dashboard, locate the affected task row and click **Relaunch**. Stampede opens a fresh worker terminal with the same harness, model, and effort in the existing worktree and branch, instructing the new worker to check git status and the branch log before resuming work.
+- **Fix:** On the coordinator dashboard, locate the affected task row and click **Relaunch**. Stampede opens a fresh worker terminal with the same harness, model, effort, and worker placement in the existing worktree and branch, instructing the new worker to check git status and the branch log before resuming work.
 
 ### "Plan marker found but unreadable" or dropped marker issue stays visible
 
