@@ -150,7 +150,78 @@ export function extractPlanMarker(text, prefix) {
   return { status: "unreadable", snippet: text.slice(at, at + 120) };
 }
 
-export async function resolvePlanFile(ref, { repo, home, readFile, realpath }) {
+/**
+ * Normalize a file-handoff ref from the screen (strips quotes/backticks and trailing punctuation).
+ * Returns null for the prompt's own placeholder (`@.stampede/plan-<planId>.json`).
+ */
+export function cleanPlanRef(ref) {
+  const r = String(ref ?? "").replace(/^[`'"]+/, "").replace(/[`'".,;:)\]]+$/, "");
+  if (!r || /[<>]/.test(r)) return null;
+  return r;
+}
+
+/**
+ * A stable identity for a marker, known before any file is read: `file:<cleaned first-line ref>` for
+ * an @path marker, `inline:<FNV-1a of the whitespace-collapsed JSON>` for an inline one. null when
+ * there is nothing to identify (no marker, placeholder ref, unreadable inline text).
+ */
+export function markerIdentity(found) {
+  if (!found) return null;
+  if (found.status === "file") {
+    const ref = cleanPlanRef(found.ref);
+    return ref ? `file:${ref}` : null;
+  }
+  if (found.status === "ok" && found.plan && typeof found.plan === "object") {
+    return `inline:${markerKey(JSON.stringify(found.plan).replace(/\s+/g, " ").trim())}`;
+  }
+  return null;
+}
+
+export const MAX_DISPATCHED_MARKERS = 50;
+
+/** The dispatchedMarkers entry for `id`, or null. */
+export function findDispatchedMarker(list, id) {
+  if (!id || !Array.isArray(list)) return null;
+  return list.find((m) => m && m.id === id) ?? null;
+}
+
+/** `list` with `{ id, planId, at }` added for each new id, keeping the last MAX_DISPATCHED_MARKERS. */
+export function addDispatchedMarkers(list, ids, planId, at = Date.now()) {
+  const out = Array.isArray(list) ? list.filter((m) => m && typeof m.id === "string") : [];
+  for (const id of ids ?? []) {
+    if (!id || out.some((m) => m.id === id)) continue;
+    out.push({ id, planId: planId ?? null, at });
+  }
+  return out.slice(-MAX_DISPATCHED_MARKERS);
+}
+
+function trimSlash(p) { return typeof p === "string" && p.trim() ? (normalizePosix(p.trim()).replace(/\/+$/, "") || "/") : null; }
+
+/**
+ * Where a relative `@path` is looked up, in order: the Leader's live folder, then the run's repo.
+ * Each base is `{ repo, onlyHerdr }` for resolvePlanFile. A Leader folder that is the user's home
+ * (or above it, e.g. "/") only serves paths inside ~/.herdr (onlyHerdr), never arbitrary files there.
+ * Duplicates are dropped; a missing Leader folder leaves only the run's repo.
+ */
+export function planRefBases({ ref, leaderCwd, runRepo, userHome } = {}) {
+  const bases = [];
+  const home = trimSlash(userHome);
+  const cwd = trimSlash(leaderCwd);
+  const repo = trimSlash(runRepo);
+  const add = (base, onlyHerdr) => {
+    if (!base || bases.some((b) => b.repo === base && b.onlyHerdr === onlyHerdr)) return;
+    bases.push({ repo: base, onlyHerdr });
+  };
+  if (cwd) {
+    const atOrAboveHome = home && (cwd === home || cwd === "/" || home.startsWith(`${cwd}/`));
+    add(cwd, Boolean(atOrAboveHome));
+  }
+  add(repo, false);
+  void ref; // absolute and relative refs use the same bases; resolvePlanFile applies them.
+  return bases;
+}
+
+export async function resolvePlanFile(ref, { repo, home, readFile, realpath, onlyHerdr = false }) {
   try {
     if (typeof ref !== "string" || !ref || ref.split("/").includes("..")) throw new Error("Invalid plan path");
     const repoReal = await realpath(repo);
@@ -158,7 +229,9 @@ export async function resolvePlanFile(ref, { repo, home, readFile, realpath }) {
     const candidate = resolvePosix(repo, ref);
     const resolved = await realpath(candidate);
     const inside = (base) => resolved === base || resolved.startsWith(`${base === "/" ? "" : base}/`);
-    if (!inside(repoReal) && !inside(homeHerdrReal)) throw new Error("Plan path is outside the repository and ~/.herdr");
+    if (onlyHerdr ? !inside(homeHerdrReal) : !inside(repoReal) && !inside(homeHerdrReal)) {
+      throw new Error(onlyHerdr ? `Plan path is outside ~/.herdr (relative to ${repo})` : "Plan path is outside the repository and ~/.herdr");
+    }
     const content = await readFile(resolved, "utf8");
     const plan = JSON.parse(String(content));
     if (!plan || typeof plan !== "object" || isExamplePlan(plan)) throw new Error("Invalid or reserved example plan");
