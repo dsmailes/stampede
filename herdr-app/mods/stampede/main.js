@@ -45,6 +45,12 @@ import {
   findDispatchedMarker,
   addDispatchedMarkers,
   planRefBases,
+  nextMarkerIssue,
+  concurrentDispatchCheck,
+  planSnapshotCheck,
+  countMarkers,
+  markerReposted,
+  normalizePlanBase,
 } from "./lib/plan.js";
 import { resolveWorkerRepo, isHomeFolder } from "./lib/worker-folder.js";
 import {
@@ -115,6 +121,43 @@ function pendingMemo(found) {
   }
   const text = found.status === "ok" ? JSON.stringify(found.plan) : found.status === "unreadable" ? String(found.snippet ?? "") : "";
   return text ? { text, key: markerKey(text) } : null;
+}
+
+const PLAN_CHANGED_MESSAGE = "Plan file changed after the marker was posted; print the marker again.";
+
+/** markerIssue for a pendingMarker cleared without a dispatch (kind "dropped"; stays until another marker). */
+function droppedIssue(pending, reason) {
+  const where = pending.ref ? `@${pending.ref}` : String(pending.text ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
+  return {
+    kind: "dropped",
+    title: "Stampede plan marker dropped",
+    message: `Plan marker dropped: ${reason}.`,
+    detail: where,
+    key: markerKey(`dropped:${pending.key}`),
+    markerKey: pending.key,
+    at: Date.now(),
+    notify: true,
+  };
+}
+
+/** markerIssue for a plan file whose content no longer matches the snapshot taken when its marker was first seen. */
+function changedIssue(memoKey, ref, newHash, seenCount) {
+  return {
+    kind: "changed",
+    title: "Stampede plan not dispatched",
+    message: PLAN_CHANGED_MESSAGE,
+    detail: ref ? `@${ref}` : null,
+    key: markerKey(`changed:${memoKey}:${newHash ?? "unreadable"}`),
+    markerKey: memoKey,
+    seenCount: Number.isFinite(seenCount) ? seenCount : null,
+    at: Date.now(),
+    notify: true,
+  };
+}
+
+/** Header text for a dispatch held by running workers: "<task> working since HH:MM", or the concurrent reason. */
+function holdText(hold, since) {
+  return hold.code === "working" && Number.isFinite(since) ? `${hold.reason} since ${clockTime(since)}` : hold.reason;
 }
 
 /** markerIdentity of a remembered pendingMarker (see pendingMemo). */
@@ -958,8 +1001,31 @@ export default class StampedeMod extends View {
     return resolveLeaderTerminal(r, this.leaderContext());
   }
 
-  hasRunningWorkers(r) {
-    return (r.tasks ?? []).some((task) => this.findWorkerLiveStatus(r, task)?.status === "working");
+  /**
+   * Whether a task's worker is really running: its terminal still exists and its agent reports
+   * "working" (the terminal's own status when no agent is listed). A gone terminal never counts.
+   */
+  isTaskRunning(r, task) {
+    if (!task || task.launchError) return false;
+    const live = this.findWorkerLiveStatus(r, task);
+    if (!live?.terminal || live.status !== "working") return false;
+    const ag = (typeof agents === "function" ? agents() : []).find((a) => a.address === live.terminal);
+    if (ag) return ag.status === "working";
+    const term = (typeof terminals === "function" ? terminals() : []).find((x) => x.address === live.terminal || x.id === live.terminal);
+    if (term) return term.status === "working";
+    return panes().find((p) => p.terminal === live.terminal)?.status === "working";
+  }
+
+  runningTasks(r) {
+    return (r?.tasks ?? []).filter((task) => this.isTaskRunning(r, task));
+  }
+
+  /** null when `plan` may be dispatched now, else concurrentDispatchCheck's { code, reason, tasks }. */
+  dispatchHoldFor(r, plan) {
+    const runningTasks = this.runningTasks(r);
+    if (!runningTasks.length) return null;
+    const check = concurrentDispatchCheck({ plan, isolation: resolveIsolation(r, plan), runningTasks });
+    return check.ok ? null : check;
   }
 
   pollRuns(cx) {
@@ -1027,8 +1093,8 @@ export default class StampedeMod extends View {
     if (this.dispatching.has(runId)) return this.recordSkip(runId, "dispatching");
     if (this.reading.has(runId)) return this.recordSkip(runId, "read in progress");
     const r = this.captureLeaderTerminal(initial);
-    // Guard: never dispatch a new round while any worker from the current round is still actively working
-    if (this.hasRunningWorkers(r)) return this.recordSkip(runId, "worker running");
+    // Running workers no longer stop the read: a plan found while they work is held (dispatchHoldFor),
+    // so the header can say why and a "concurrent" plan can start alongside them.
     const termAddr = this.leaderTerminalOf(r);
     if (!termAddr) return this.recordSkip(runId, "no leader terminal");
 
@@ -1067,11 +1133,27 @@ export default class StampedeMod extends View {
         if (outcome.rememberMarkers?.length) {
           next.dispatchedMarkers = addDispatchedMarkers(fresh.dispatchedMarkers, outcome.rememberMarkers, outcome.planId);
         }
-        if (outcome.pendingMarker !== undefined) next.pendingMarker = outcome.pendingMarker;
-        // A worker-repo refusal (set by dispatchWorkers) stays while the Leader still shows that plan.
-        const repoIssue = fresh.markerIssue?.kind === "repo" && outcome.plan && fresh.markerIssue.planId === outcome.planId ? fresh.markerIssue : null;
-        next.markerIssue = outcome.issue ?? repoIssue;
-        const issue = outcome.issue;
+        // A plan found while workers run is held: remember since when, for the header.
+        const hold = outcome.plan ? this.dispatchHoldFor(fresh, outcome.plan) : null;
+        let pendingNext = outcome.pendingMarker;
+        if (hold) {
+          const base = pendingNext !== undefined ? pendingNext : fresh.pendingMarker;
+          const heldSince = base?.heldSince ?? fresh.dispatchHold?.since ?? Date.now();
+          if (base) pendingNext = { ...base, heldSince };
+          next.dispatchHold = { code: hold.code, reason: holdText(hold, heldSince), tasks: hold.tasks ?? [], since: heldSince, at: Date.now() };
+        } else if (outcome.plan || pendingNext === null || (pendingNext === undefined && !fresh.pendingMarker)) {
+          next.dispatchHold = null;
+        }
+        if (pendingNext !== undefined) next.pendingMarker = pendingNext;
+        // A pendingMarker is never dropped silently: anything but a dispatch, a replacing marker or a
+        // reported issue becomes a "dropped" issue.
+        let issue = outcome.issue ?? null;
+        if (!issue && fresh.pendingMarker && pendingNext === null && outcome.status !== "dispatched" && !outcome.replaced) {
+          issue = droppedIssue(fresh.pendingMarker, outcome.dropped ?? "it can no longer be acted on");
+        }
+        const kept = nextMarkerIssue({ previous: fresh.markerIssue ?? null, outcome: { ...outcome, issue }, markerOnScreen: Boolean(outcome.markerOnScreen), markerKey: outcome.markerKey ?? null });
+        // The same issue keeps the time it was first raised.
+        next.markerIssue = kept && fresh.markerIssue && kept.key && kept.key === fresh.markerIssue.key && fresh.markerIssue.at ? { ...kept, at: fresh.markerIssue.at } : kept;
         if (issue?.notify) {
           const notified = Array.isArray(next.notifiedMarkerKeys) ? next.notifiedMarkerKeys : [];
           if (!notified.includes(issue.key)) {
@@ -1084,7 +1166,12 @@ export default class StampedeMod extends View {
           }
         }
         putRun(store, next);
-        if (outcome.plan) dispatch = outcome;
+        if (outcome.plan && !hold) {
+          const snap = next.pendingMarker?.hash && next.pendingMarker.snapshotRef
+            ? { ref: next.pendingMarker.snapshotRef, hash: next.pendingMarker.hash, key: next.pendingMarker.key, count: outcome.screenCount ?? null }
+            : null;
+          dispatch = { ...outcome, snapshot: snap };
+        }
       } catch (e) {
         warn(`reading the Leader of run ${runId} failed:`, String(e?.message ?? e));
       } finally {
@@ -1092,7 +1179,7 @@ export default class StampedeMod extends View {
       }
       if (dispatch) {
         try {
-          await this.dispatchWorkers(runId, dispatch.plan, dispatch.planId, cx, dispatch.markerIds ?? []);
+          await this.dispatchWorkers(runId, dispatch.plan, dispatch.planId, cx, dispatch.markerIds ?? [], dispatch.snapshot);
         } catch (e) {
           warn(`dispatch for run ${runId} failed:`, String(e));
         }
@@ -1109,28 +1196,82 @@ export default class StampedeMod extends View {
   async readMarker(r, text, leaderBusy, cx) {
     const pending = r.pendingMarker ?? null;
     const found = extractPlanMarker(text, r.marker);
+    const count = countMarkers(text, r.marker);
+    const screen = { count, leaderBusy, screenCount: leaderBusy ? null : count };
     let onScreen = null;
     if (found.status !== "none") {
-      onScreen = { found, outcome: await this.interpretMarker(r, found, leaderBusy, cx), memo: pendingMemo(found) };
+      const memo = pendingMemo(found);
+      // A marker whose plan file changed after it was posted waits until it is printed again.
+      const held = this.changedMarkerHold(r, memo, screen);
+      if (held) return held;
+      const outcome = this.withMarkerKey(await this.interpretMarker(r, found, leaderBusy, cx), memo);
+      onScreen = { found, outcome, memo };
+      const seen = { markerOnScreen: Boolean(memo) && outcome.status !== "none", markerKey: memo?.key ?? null, screenCount: screen.screenCount };
       // A marker Stampede still has to act on: remember it (replacing an older one).
-      if (!onScreen.outcome.settled) {
-        const memo = onScreen.memo;
-        const keep = memo && pending && pending.key === memo.key ? pending.firstSeen : Date.now();
-        return { ...onScreen.outcome, pendingMarker: this.pendingAfter(memo ? { ...memo, firstSeen: keep } : null, onScreen.outcome, leaderBusy) };
+      if (!outcome.settled) {
+        const same = memo && pending && pending.key === memo.key;
+        const keep = same
+          ? { firstSeen: pending.firstSeen, ...(pending.hash ? { hash: pending.hash, snapshotRef: pending.snapshotRef } : {}), ...(pending.heldSince ? { heldSince: pending.heldSince } : {}) }
+          : { firstSeen: Date.now() };
+        const next = this.pendingAfter(memo ? { ...memo, ...keep } : null, outcome, leaderBusy);
+        // No memo: a newer, unidentifiable marker replaced the remembered one.
+        return { ...this.snapshotOutcome(outcome, next, screen), ...seen, ...(!memo ? { replaced: true } : {}) };
       }
-      if (pending && onScreen.memo?.key === pending.key) return { ...onScreen.outcome, pendingMarker: null };
-      if (pending && onScreen.outcome.status === "dispatched" && memoIdentity(pending) === markerIdentity(found)) {
-        return { ...onScreen.outcome, pendingMarker: null };
+      if (pending && memo?.key === pending.key) return { ...outcome, ...seen, pendingMarker: null, ...this.dropReason(outcome) };
+      if (pending && outcome.status === "dispatched" && memoIdentity(pending) === markerIdentity(found)) {
+        return { ...outcome, ...seen, pendingMarker: null };
       }
     }
-    if (!pending) return onScreen ? onScreen.outcome : { status: "none" };
+    const seen = onScreen
+      ? { markerOnScreen: Boolean(onScreen.memo) && onScreen.outcome.status !== "none", markerKey: onScreen.memo?.key ?? null, screenCount: screen.screenCount }
+      : { markerOnScreen: false, markerKey: null, screenCount: screen.screenCount };
+    if (!pending) return { ...(onScreen ? onScreen.outcome : { status: "none" }), ...seen };
     // No new marker on screen: retry the remembered one.
     const retryFound = pending.ref
       ? { status: "file", ref: pending.ref, refs: Array.isArray(pending.refs) ? pending.refs : [pending.ref] }
       : extractPlanMarker(`${r.marker} ${pending.text ?? ""}`, r.marker);
-    const outcome = await this.interpretMarker(r, retryFound, leaderBusy, cx);
-    if (outcome.settled) return { ...(onScreen ? onScreen.outcome : { status: "none" }), pendingMarker: null };
-    return { ...outcome, pendingMarker: this.pendingAfter(pending, outcome, leaderBusy) };
+    const outcome = this.withMarkerKey(await this.interpretMarker(r, retryFound, leaderBusy, cx), pending);
+    if (outcome.settled) return { ...(onScreen ? onScreen.outcome : { status: "none" }), ...seen, pendingMarker: null, ...this.dropReason(outcome) };
+    return { ...this.snapshotOutcome(outcome, this.pendingAfter(pending, outcome, leaderBusy), screen), ...seen };
+  }
+
+  /** Why a settled outcome drops a pendingMarker ({} when it was dispatched, which is not a drop). */
+  dropReason(outcome) {
+    if (outcome.status === "dispatched") return {};
+    return { dropped: "the marker is a placeholder or the reserved format example" };
+  }
+
+  /** An outcome's issue tagged with its marker (memo key) and the time it was raised. */
+  withMarkerKey(outcome, memo) {
+    if (!outcome?.issue) return outcome;
+    return { ...outcome, issue: { ...outcome.issue, markerKey: memo?.key ?? null, at: Date.now() } };
+  }
+
+  /**
+   * While the run has a "changed" issue for the marker on screen, that marker is not acted on until
+   * it is printed again (more markers on a full screen than when the issue was set). Returns the
+   * held outcome, or null to read the marker normally.
+   */
+  changedMarkerHold(r, memo, screen) {
+    const issue = r.markerIssue;
+    if (issue?.kind !== "changed" || !memo || memo.key !== issue.markerKey) return null;
+    const check = markerReposted({ seenCount: issue.seenCount ?? null, count: screen.count, leaderBusy: screen.leaderBusy });
+    if (check.reposted) return null;
+    return { status: "changed", markerOnScreen: true, markerKey: memo.key, screenCount: screen.screenCount, issue: { ...issue, seenCount: check.seenCount } };
+  }
+
+  /**
+   * Applies the plan-file snapshot: the first resolved content hash is stored on the pendingMarker;
+   * a later read with another hash is not dispatched, clears the pendingMarker and raises "changed".
+   */
+  snapshotOutcome(outcome, pendingMarker, screen) {
+    if (!pendingMarker || !outcome.planHash) return { ...outcome, pendingMarker };
+    const check = planSnapshotCheck({ snapshotHash: pendingMarker.hash, currentHash: outcome.planHash });
+    if (check.ok) {
+      return { ...outcome, pendingMarker: pendingMarker.hash ? pendingMarker : { ...pendingMarker, hash: outcome.planHash, snapshotRef: outcome.planRef } };
+    }
+    const { plan: _p, planId: _id, markerIds: _m, ...rest } = outcome;
+    return { ...rest, status: "changed", pendingMarker: null, issue: changedIssue(pendingMarker.key, outcome.planRef ?? pendingMarker.snapshotRef, outcome.planHash, screen.screenCount) };
   }
 
   /** pendingMarker after an outcome: cleared once reported unreadable while the Leader is idle. */
@@ -1155,6 +1296,8 @@ export default class StampedeMod extends View {
     if (known) return { status: "dispatched", planId: known.planId ?? null, settled: true };
     let plan = null;
     let source = "inline";
+    let planHash = null;
+    let planRef = null;
     // Identities this marker is known by once dispatched: the first-line ref and the winning candidate.
     const markerIds = identity ? [identity] : [];
     if (found.status === "file") {
@@ -1166,6 +1309,8 @@ export default class StampedeMod extends View {
         if (resolved.ok) {
           plan = resolved.plan;
           source = `@${ref}`;
+          planHash = resolved.hash ?? null;
+          planRef = ref;
           const candidateId = markerIdentity({ status: "file", ref });
           if (candidateId && !markerIds.includes(candidateId)) markerIds.push(candidateId);
           break;
@@ -1176,7 +1321,7 @@ export default class StampedeMod extends View {
         if (leaderBusy) return { status: "file" };
         return {
           status: "unreadable",
-          issue: { message: "Plan marker found but unreadable (plan file).", detail: firstError, key: markerKey(refs[0]), notify: true },
+          issue: { kind: "unreadable", message: "Plan marker found but unreadable (plan file).", detail: firstError, key: markerKey(refs[0]), notify: true },
         };
       }
     } else if (found.status === "ok") {
@@ -1186,7 +1331,7 @@ export default class StampedeMod extends View {
       const snippet = String(found.snippet ?? "").replace(/\s+/g, " ").trim();
       return {
         status: "unreadable",
-        issue: { message: "Plan marker found but unreadable (truncated or invalid JSON).", detail: snippet, key: markerKey(found.snippet ?? ""), notify: true },
+        issue: { kind: "unreadable", message: "Plan marker found but unreadable (truncated or invalid JSON).", detail: snippet, key: markerKey(found.snippet ?? ""), notify: true },
       };
     } else {
       return { status: found.status, settled: true };
@@ -1212,10 +1357,22 @@ export default class StampedeMod extends View {
       const { repo: _r, ...rest } = plan;
       plan = rest;
     }
+    const baseCheck = normalizePlanBase(plan.base);
+    if (!baseCheck.ok) {
+      return {
+        status: found.status,
+        issue: { title: "Stampede plan not dispatched", message: `Plan found but not dispatched: ${baseCheck.error}`, detail: source, key: markerKey(`${planId}:base:${baseCheck.error}`), notify: true },
+      };
+    }
+    if (baseCheck.base) plan = { ...plan, base: baseCheck.base };
+    else if ("base" in plan) {
+      const { base: _b, ...rest } = plan;
+      plan = rest;
+    }
     const dispatchedIds = Array.isArray(r.dispatchedPlanIds) ? r.dispatchedPlanIds : [];
     // Dispatched before this marker was remembered: remember it now so later polls skip the read.
     if (dispatchedIds.includes(planId)) return { status: "dispatched", planId, settled: true, rememberMarkers: markerIds };
-    return { status: found.status, plan, planId, markerIds };
+    return { status: found.status, plan, planId, markerIds, ...(planHash ? { planHash, planRef } : {}) };
   }
 
   /**
@@ -1247,7 +1404,7 @@ export default class StampedeMod extends View {
    * resolvePlanFile with readFile/realpath built on the run's machine (cached briefly). A relative
    * ref is tried against the Leader's live folder first, then the run's repo (planRefBases).
    */
-  async resolvePlanRef(r, ref, cx) {
+  async resolvePlanRef(r, ref, cx, { noCache = false } = {}) {
     const on = r.machine ?? null;
     let userHome, leaderCwd;
     try {
@@ -1260,7 +1417,7 @@ export default class StampedeMod extends View {
     if (!bases.length) return { ok: false, error: "No folder to resolve the plan path against" };
     let first = null;
     for (const base of bases) {
-      const result = await this.resolvePlanRefIn(r, ref, base, userHome, cx);
+      const result = await this.resolvePlanRefIn(r, ref, base, userHome, cx, noCache);
       if (result.ok) return result;
       first ??= result;
     }
@@ -1268,10 +1425,10 @@ export default class StampedeMod extends View {
   }
 
   /** resolvePlanRef against one `{ repo, onlyHerdr }` base. */
-  async resolvePlanRefIn(r, ref, base, userHome, cx) {
+  async resolvePlanRefIn(r, ref, base, userHome, cx, noCache = false) {
     const key = `${r.id}:${base.repo}:${base.onlyHerdr ? "h" : "r"}:${ref}`;
     const cached = this.planFileCache[key];
-    if (cached && Date.now() - cached.at < PLAN_FILE_CACHE_MS) return cached.result;
+    if (!noCache && cached && Date.now() - cached.at < PLAN_FILE_CACHE_MS) return cached.result;
     const on = r.machine ?? null;
     const cwd = base.repo;
     let result;
@@ -1314,7 +1471,7 @@ export default class StampedeMod extends View {
     return h;
   }
 
-  async dispatchWorkers(runId, plan, planId, cx, markerIds = []) {
+  async dispatchWorkers(runId, plan, planId, cx, markerIds = [], snapshot = null) {
     if (this.dispatching.has(runId)) return;
     const current = getRun(store, runId);
     if (!current || !isLivePhase(current.phase)) return;
@@ -1325,12 +1482,23 @@ export default class StampedeMod extends View {
     if (dispatchedIds.includes(planId)) return;
     if (current.dispatched && canonicalPlanId(current) === planId) return;
 
-    // Double check: refuse if workers from current round are actively working
-    if (this.hasRunningWorkers(current)) return;
+    // Double check: running workers hold the plan unless it may run concurrently.
+    const hold = this.dispatchHoldFor(current, plan);
+    if (hold) return this.recordSkip(runId, holdText(hold, current.pendingMarker?.heldSince ?? current.dispatchHold?.since));
 
     const since = Date.now();
     this.dispatching.set(runId, since);
     try {
+      // The plan file must still be the one seen when the marker was first resolved (re-read, no cache).
+      if (snapshot?.ref && snapshot.hash) {
+        const again = await this.resolvePlanRef(current, snapshot.ref, cx, { noCache: true });
+        const check = planSnapshotCheck({ snapshotHash: snapshot.hash, currentHash: again.ok ? again.hash : "unreadable" });
+        if (!check.ok) {
+          this.markPlanChanged(runId, snapshot, again.ok ? again.hash : null);
+          cx.notify();
+          return;
+        }
+      }
       let place;
       try {
         place = await this.resolveDispatchRepo(current, plan, planId, cx);
@@ -1341,6 +1509,15 @@ export default class StampedeMod extends View {
       if (!place.ok) {
         cx.notify();
         return;
+      }
+      // Optional plan "base": worktrees branch from it, so it must be a local branch.
+      if (plan.base) {
+        const verified = await gitExec(place.repo ?? current.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${plan.base}`], current.machine);
+        if (!verified.ok) {
+          this.refuseDispatch(runId, planId, `base branch "${plan.base}" is not a local branch`, `Create the branch, or re-emit the plan with "base" set to an existing local branch.`);
+          cx.notify();
+          return;
+        }
       }
       // Re-read after the git checks; the record may have moved on.
       const latestBefore = getRun(store, runId);
@@ -1376,7 +1553,25 @@ export default class StampedeMod extends View {
     return res;
   }
 
-  refuseDispatch(runId, planId, reason) {
+  /** The plan file changed after its marker was posted: no dispatch, pendingMarker cleared, "changed" issue. */
+  markPlanChanged(runId, snapshot, newHash) {
+    const fresh = getRun(store, runId);
+    if (!fresh) return;
+    const issue = changedIssue(snapshot.key, snapshot.ref, newHash, snapshot.count);
+    const notified = Array.isArray(fresh.notifiedMarkerKeys) ? fresh.notifiedMarkerKeys : [];
+    const first = !notified.includes(issue.key);
+    putRun(store, {
+      ...fresh,
+      pendingMarker: null,
+      dispatchHold: null,
+      markerIssue: issue,
+      ...(first ? { notifiedMarkerKeys: [...notified, issue.key].slice(-50) } : {}),
+    });
+    warn(`run ${runId}: plan file @${snapshot.ref} changed after its marker was posted; not dispatched.`);
+    if (first) notify({ title: issue.title, body: `${fresh.repoName}: ${issue.message} ${issue.detail ?? ""}`.trim(), level: "error" });
+  }
+
+  refuseDispatch(runId, planId, reason, detail = "Re-emit the plan with \"repo\" set to the absolute path of the git repository.") {
     const key = markerKey(`repo:${planId}:${reason}`);
     const fresh = getRun(store, runId);
     if (!fresh) return;
@@ -1388,7 +1583,7 @@ export default class StampedeMod extends View {
         kind: "repo",
         planId,
         message: `Workers not started: ${reason}.`,
-        detail: "Re-emit the plan with \"repo\" set to the absolute path of the git repository.",
+        detail,
         key,
         notify: true,
       },
@@ -1416,7 +1611,10 @@ export default class StampedeMod extends View {
     const overlaps = findScopeOverlaps(plan.tasks);
 
     const round = (current.round || 0) + 1;
-    const previousTasks = current.tasks ?? [];
+    // Workers still running (a "concurrent" plan) keep their dashboard rows in run.tasks; the rest move to history.
+    const carried = (current.tasks ?? []).filter((t) => this.isTaskRunning(current, t));
+    const carriedIds = new Set(carried.map((t) => t.id));
+    const previousTasks = (current.tasks ?? []).filter((t) => !carriedIds.has(t.id));
     const allHistoricalIds = new Set([
       ...(current.history ?? []).flatMap((h) => (h.tasks ?? []).map((t) => t.id)),
       ...previousTasks.map((t) => t.id),
@@ -1446,7 +1644,8 @@ export default class StampedeMod extends View {
         ...(current.history ?? []),
         ...(previousTasks.length ? [{ round: current.round || 1, title: current.title, tasks: previousTasks }] : []),
       ],
-      tasks: plan.tasks.map((t, idx) => {
+      dispatchHold: null,
+      tasks: [...carried.map((t) => ({ ...t, sameCheckout: this.taskSameCheckout(current, t), carriedFrom: t.carriedFrom ?? (current.round || 1) })), ...plan.tasks.map((t, idx) => {
         const rawId = (t.id || `task-${idx + 1}`).replace(/[^A-Za-z0-9._-]+/g, "-");
         let id = rawId;
         let suffix = 2;
@@ -1487,8 +1686,9 @@ export default class StampedeMod extends View {
           ...(switchedFrom ? { switchedFrom } : {}),
           tabName: `${id} (${harness})`,
           branch: `stampede/${id}`,
+          sameCheckout: wantsSameCheckout,
         };
-      }),
+      })],
     };
     putRun(store, updated);
     if (overlaps.length) {
@@ -1498,11 +1698,16 @@ export default class StampedeMod extends View {
 
     try {
       const userHome = home();
-      const baseRes = await gitExec(updated.repo, ["rev-parse", "--abbrev-ref", "HEAD"], updated.machine);
-      const baseBranch = baseRes.ok && baseRes.out ? baseRes.out : "HEAD";
+      // Worktrees branch from the plan's "base" (checked in dispatchWorkers), else the checked-out branch.
+      let baseBranch = plan.base;
+      if (!baseBranch) {
+        const baseRes = await gitExec(updated.repo, ["rev-parse", "--abbrev-ref", "HEAD"], updated.machine);
+        baseBranch = baseRes.ok && baseRes.out ? baseRes.out : "HEAD";
+      }
       const launchFailures = [];
+      const newTasks = updated.tasks.filter((t) => !carriedIds.has(t.id));
 
-      for (const task of updated.tasks) {
+      for (const task of newTasks) {
         const agentObj = this.agentFor(task.preferred_harness);
         task.baseBranch = baseBranch;
         const workerPrompt = buildWorkerPrompt(task, baseBranch, wantsSameCheckout);
@@ -1558,11 +1763,16 @@ export default class StampedeMod extends View {
           task.spaceId = res?.space ?? null;
         }
       }
-      // Merge the launched task details into the latest record (other fields may have moved on).
+      // Merge the launched task details into the latest record (other fields, and carried rows, may have moved on).
       const latest = getRun(store, runId) ?? updated;
-      putRun(store, { ...latest, tasks: updated.tasks });
+      const launchedById = new Map(newTasks.map((t) => [t.id, t]));
+      const latestIds = new Set((latest.tasks ?? []).map((t) => t.id));
+      putRun(store, {
+        ...latest,
+        tasks: [...(latest.tasks ?? []).map((t) => launchedById.get(t.id) ?? t), ...newTasks.filter((t) => !latestIds.has(t.id))],
+      });
 
-      const launched = updated.tasks.length - launchFailures.length;
+      const launched = newTasks.length - launchFailures.length;
       notify({
         title: round > 1 ? `Stampede Dispatched (Round ${round}: ${launched} workers)` : `Stampede Dispatched (${launched} workers)`,
         body: wantsSameCheckout
@@ -1710,7 +1920,7 @@ export default class StampedeMod extends View {
           enabled: (shared(SETUP_KEY) ?? {}).autoTrustWorktrees === true,
           dialog,
           task,
-          sameCheckout: Boolean(latest ? latest.sameCheckout : activeRun.sameCheckout),
+          sameCheckout: this.taskSameCheckout(latest ?? activeRun, task),
           userHome: home(),
           repoName: activeRun.repoName,
           acceptedCount: accepted,
@@ -1792,7 +2002,7 @@ export default class StampedeMod extends View {
 
   /** True when a done worktree task has commits on its branch beyond its base (it finished). */
   async taskHasCommits(r, task) {
-    if (r.sameCheckout || !task.worktree || !task.baseBranch) return false;
+    if (this.taskSameCheckout(r, task) || !task.worktree || !task.baseBranch) return false;
     const res = await gitExec(task.worktree, ["rev-list", "--count", `${task.baseBranch}..HEAD`], r.machine);
     return res.ok && Number(res.out) > 0;
   }
@@ -1906,7 +2116,12 @@ export default class StampedeMod extends View {
 
   /** The folder a replacement worker opens in: the task's worktree, or run.repo for same-checkout runs. */
   failoverFolder(r, task) {
-    return r.sameCheckout ? r.repo : (task.worktree ?? null);
+    return this.taskSameCheckout(r, task) ? r.repo : (task.worktree ?? null);
+  }
+
+  /** A task's own isolation (stored at launch); older tasks follow the run. */
+  taskSameCheckout(r, task) {
+    return typeof task?.sameCheckout === "boolean" ? task.sameCheckout : Boolean(r?.sameCheckout);
   }
 
   /** Sync part of the worker-folder rule for a replacement; null when the folder may be used. */
@@ -1967,7 +2182,7 @@ export default class StampedeMod extends View {
             warn(`stopping ${old} for ${taskId} failed:`, String(e));
           }
         }
-        const sameCheckout = Boolean(r.sameCheckout);
+        const sameCheckout = this.taskSameCheckout(r, task);
         let baseBranch = task.baseBranch;
         if (!baseBranch) {
           const b = await gitExec(r.repo, ["rev-parse", "--abbrev-ref", "HEAD"], r.machine);
@@ -2015,6 +2230,151 @@ export default class StampedeMod extends View {
       } catch (e) {
         warn(`failover of ${taskId} failed:`, String(e));
         this.updateTask(runId, taskId, (x) => ({ ...x, failoverIssue: `switch failed: ${String(e)}` }));
+      } finally {
+        this.switching.delete(key);
+        cx.notify();
+      }
+    });
+  }
+
+  /** The dashboard offers Relaunch for a failed/blocked task or one whose terminal is gone, never a working one. */
+  canRelaunch(st, task) {
+    if (st === "working") return false;
+    return st === "blocked" || st === "gone" || st === "failed" || Boolean(task?.launchError);
+  }
+
+  /**
+   * The relaunched worker's worktree: the task's own one when it still exists on the task branch,
+   * else recreated from the task branch (or, if that branch is gone, from the task's base).
+   * { ok: true, path } or { ok: false, reason }.
+   */
+  async relaunchWorktree(r, task, baseBranch) {
+    const on = r.machine ?? null;
+    const userHome = await this.homeOn(on);
+    const slug = String(task.branch ?? `stampede/${task.id}`).replace(/[^A-Za-z0-9._-]+/g, "-");
+    const wtPath = task.worktree ?? `${userHome}/.herdr/worktrees/${r.repoName}/${slug}`;
+    const branch = task.branch ?? `stampede/${task.id}`;
+    const top = await gitExec(wtPath, ["rev-parse", "--show-toplevel"], on).catch(() => ({ ok: false }));
+    if (top.ok && top.out.replace(/\/+$/, "") === wtPath.replace(/\/+$/, "")) {
+      const head = await gitExec(wtPath, ["rev-parse", "--abbrev-ref", "HEAD"], on);
+      if (head.ok && head.out === branch) return { ok: true, path: wtPath, reused: true };
+      return { ok: false, reason: `${wtPath} is on ${head.out || "an unknown branch"}, not ${branch}` };
+    }
+    // A worktree folder that was deleted is still registered until pruned.
+    await gitExec(r.repo, ["worktree", "prune"], on);
+    const exists = (await gitExec(r.repo, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], on)).ok;
+    const args = exists ? ["worktree", "add", wtPath, branch] : ["worktree", "add", "-b", branch, wtPath, baseBranch];
+    const added = await gitExec(r.repo, args, on);
+    if (!added.ok) return { ok: false, reason: `git worktree add failed: ${firstLine(added.err) || "unknown error"}` };
+    await this.linkNodeModules(r.repo, wtPath, on);
+    return { ok: true, path: wtPath, reused: false };
+  }
+
+  /**
+   * Opens a fresh worker for a task (dashboard "Relaunch"): same harness (its current failover
+   * harness), model and effort, in the same worktree and branch (recreated from the branch when the
+   * folder is gone) or the shared checkout. Never relaunches a task whose terminal is live and working.
+   */
+  relaunchTask(runId, taskId, cx) {
+    const key = `${runId}:${taskId}`;
+    if (this.switching.has(key)) return;
+    const r = getRun(store, runId);
+    const task = (r?.tasks ?? []).find((x) => x.id === taskId);
+    if (!r || !task || !isLivePhase(r.phase)) return;
+    const live = this.findWorkerLiveStatus(r, task);
+    if (live?.terminal && live.status === "working") {
+      this.updateTask(runId, taskId, (x) => ({ ...x, relaunchIssue: "still working; not relaunched" }));
+      cx.notify();
+      return;
+    }
+    this.switching.add(key);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const on = r.machine ?? null;
+        const sameCheckout = this.taskSameCheckout(r, task);
+        let baseBranch = task.baseBranch;
+        if (!baseBranch) {
+          const b = await gitExec(r.repo, ["rev-parse", "--abbrev-ref", "HEAD"], on);
+          baseBranch = b.ok && b.out ? b.out : "HEAD";
+        }
+        let folder = r.repo;
+        let worktree = task.worktree ?? null;
+        if (!sameCheckout) {
+          const wt = await this.relaunchWorktree(r, task, baseBranch);
+          if (!wt.ok) {
+            this.updateTask(runId, taskId, (x) => ({ ...x, relaunchIssue: `relaunch failed: ${wt.reason}` }));
+            return;
+          }
+          folder = worktree = wt.path;
+        }
+        // Same folder rule as dispatch and failover: a git repository, never the home folder.
+        const detected = await detectRepo(folder, on).catch(() => null);
+        const userHome = await this.homeOn(on).catch(() => null);
+        const folderIssue = !detected
+          ? `${folder} does not exist or is not a git repository`
+          : userHome && (isHomeFolder(folder, userHome) || isHomeFolder(detected.top, userHome))
+            ? `refusing to launch workers in the home folder ${detected.top}`
+            : null;
+        if (folderIssue) {
+          this.updateTask(runId, taskId, (x) => ({ ...x, relaunchIssue: `relaunch failed: ${folderIssue}` }));
+          return;
+        }
+        // Re-check just before opening: the old worker must not have started working meanwhile.
+        const latestRun = getRun(store, runId) ?? r;
+        const latestTask = (latestRun.tasks ?? []).find((x) => x.id === taskId) ?? task;
+        const now = this.findWorkerLiveStatus(latestRun, latestTask);
+        if (now?.terminal && now.status === "working") {
+          this.updateTask(runId, taskId, (x) => ({ ...x, relaunchIssue: "still working; not relaunched" }));
+          return;
+        }
+        // A leftover (blocked or idle) agent is stopped so two workers never share the folder.
+        if (now?.terminal && now.status !== "gone") {
+          try {
+            await hc(["keys", now.terminal, "ctrl+c"]);
+            await hc(["keys", now.terminal, "ctrl+c"]);
+            await hc(["send", now.terminal, "exit"]);
+          } catch (e) {
+            warn(`stopping the old worker of ${taskId} failed:`, String(e));
+          }
+        }
+        const harness = latestTask.preferred_harness;
+        const promptTask = {
+          ...latestTask,
+          request: `${latestTask.request ?? ""}\nThis is a relaunch of task ${taskId}; check git status and the branch log before starting.`,
+        };
+        const prompt = buildWorkerPrompt(promptTask, baseBranch, sameCheckout);
+        const tabName = `${taskId} (${harness})`;
+        const argv = argvForTask(this.agentFor(harness), latestTask);
+        const spaceAlive = Boolean(latestTask.spaceId) && spaces().some((s) => s.id === latestTask.spaceId);
+        const res = sameCheckout || spaceAlive
+          ? run("tab.new", { name: tabName, space: (spaceAlive ? latestTask.spaceId : latestRun.spaceId) ?? undefined, folder, argv, task: prompt })
+          : run("space.new", { folder, machine: latestRun.machine, tab: tabName, argv, task: prompt });
+        this.updateTask(runId, taskId, (x) => {
+          const { launchError: _l, relaunchIssue: _r, limitHit: _h, failoverIssue: _f, finished: _d, ...rest } = x;
+          return {
+            ...rest,
+            tabName,
+            tabId: res?.tab ?? null,
+            terminal: res?.terminal ?? null,
+            spaceId: res?.space ?? (spaceAlive ? x.spaceId : null) ?? null,
+            ...(sameCheckout ? {} : { worktree }),
+            baseBranch,
+            relaunchCount: (x.relaunchCount ?? 0) + 1,
+            relaunchedAt: Date.now(),
+          };
+        });
+        delete this.trustCache[key];
+        delete this.blockState[key];
+        delete this.limitCache[key];
+        notify({
+          title: "Stampede relaunched a worker",
+          body: `Task ${taskId} (${harness}) restarted in the same ${sameCheckout ? "checkout" : "worktree"}.`,
+          level: "info",
+        });
+      } catch (e) {
+        warn(`relaunch of ${taskId} failed:`, String(e));
+        this.updateTask(runId, taskId, (x) => ({ ...x, relaunchIssue: `relaunch failed: ${String(e?.message ?? e)}` }));
       } finally {
         this.switching.delete(key);
         cx.notify();
@@ -2166,6 +2526,12 @@ export default class StampedeMod extends View {
       return { spaceId: loc.spaceId, tabId: loc.tabId, terminal: null, status: "gone" };
     }
 
+    // A task that recorded its terminal/tab (even as null: launch failed, or it was never opened) is
+    // not matched by name, so a stale tab of an earlier round with the same name never stands in for it.
+    if ("terminal" in task || "tabId" in task) {
+      return { spaceId: null, tabId: null, terminal: null, status: "gone" };
+    }
+
     // 3. Fallback: Name matching for runs saved before this change
     // Prefer a live terminal over an ended one
     const candidates = [];
@@ -2224,7 +2590,7 @@ export default class StampedeMod extends View {
     const readText = lastRead?.at ? `last read ${ago(lastRead.at)} (${lastRead.lines ?? 0} lines${markerText})` : "not read yet";
     const readNotes = [
       lastRead?.at && lastRead.complete === false ? "screen only, Leader working" : null,
-      lastRead?.skipped ? `waiting: ${lastRead.skipped}` : null,
+      activeRun.dispatchHold?.reason ? `waiting: ${activeRun.dispatchHold.reason}` : lastRead?.skipped ? `waiting: ${lastRead.skipped}` : null,
       activeRun.pendingMarker ? "marker pending" : null,
     ].filter(Boolean);
     const readLine = readNotes.length ? `${readText} · ${readNotes.join(" · ")}` : readText;
@@ -2364,6 +2730,9 @@ export default class StampedeMod extends View {
                       const live = this.findWorkerLiveStatus(activeRun, task);
                       // A task whose worktree could not be created never got a worker: show it blocked.
                       const st = task.launchError ? "blocked" : (live?.status ?? "unknown");
+                      const relaunchKey = `${activeRun.id}:${task.id}`;
+                      const relaunching = this.switching.has(relaunchKey);
+                      const relaunchable = isLivePhase(activeRun.phase) && !relaunching && this.canRelaunch(st, task);
                       const badgeColor =
                         st === "working"
                           ? t.working
@@ -2428,13 +2797,42 @@ export default class StampedeMod extends View {
                                       .child(live.terminal),
                                   ),
                                 )
-                                .child(div().text_size(11).text_color(badgeColor).child(st)),
+                                .child(div().text_size(11).text_color(badgeColor).child(relaunching ? "relaunching…" : st))
+                                .when(relaunchable, (d) =>
+                                  d.child(
+                                    div()
+                                      .id(`task-relaunch-${task.id}`)
+                                      .px(7)
+                                      .py(2)
+                                      .rounded(5)
+                                      .bg(t.raised)
+                                      .text_size(10.5)
+                                      .font_semibold()
+                                      .text_color(t.muted)
+                                      .cursor_pointer()
+                                      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                                      .on_click((_e, cx) => {
+                                        cx.stop_propagation();
+                                        this.relaunchTask(activeRun.id, task.id, cx);
+                                      })
+                                      .child("Relaunch"),
+                                  ),
+                                ),
                             ),
                         )
                         .child(div().text_size(12).text_color(t.foreground).truncate().child(task.title))
                         .child(div().text_size(10.5).text_color(t.dim).truncate().child(`scope: ${(task.write_scope ?? []).join(", ")}`))
                         .when(Boolean(task.launchError), (el) =>
                           el.child(div().text_size(10.5).text_color(t.blocked).truncate().child(task.launchError)),
+                        )
+                        .when(Boolean(task.relaunchIssue), (el) =>
+                          el.child(div().text_size(10.5).text_color(t.blocked).truncate().child(task.relaunchIssue)),
+                        )
+                        .when(Boolean(task.relaunchCount) || Boolean(task.carriedFrom), (el) =>
+                          el.child(div().text_size(10.5).text_color(t.dim).truncate().child([
+                            task.carriedFrom ? `from round ${task.carriedFrom}` : null,
+                            task.relaunchCount ? `relaunched ${task.relaunchCount}× (last ${ago(task.relaunchedAt)})` : null,
+                          ].filter(Boolean).join(" · "))),
                         )
                         .when(Boolean(dlg), (el) => el.child(this.renderTrustPanel(t, task, trustKey, trust, openTab)))
                         .when(Boolean(limit), (el) => el.child(this.renderLimitPanel(t, activeRun, task, limit, yellow, openTab)));
