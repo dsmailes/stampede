@@ -4,6 +4,13 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ## [Unreleased]
 
+### Round 11 (pending merge)
+
+### Changed
+
+- Open worktree workers as tabs in the Leader's space by default, with an optional `workerPlacement: "spaces"` setting to give each worktree its own space; relaunch preserves the task's placement.
+- Apply Codex reasoning effort when configured without a model.
+
 ### Added
 
 - Recognize already-dispatched plan markers before reading their files and show the "marker launched" status.
