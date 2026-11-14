@@ -6,7 +6,9 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ### Added
 
-- Round 9 marker follow-ups and Show dashboard (pending merge).
+- Recognize already-dispatched plan markers before reading their files and show the "marker launched" status.
+- Reopen or focus a live run dashboard with the setup view's "Show dashboard" button.
+- Round 10 dispatch, relaunch, and worktree improvements (pending merge).
 - Configure a default model for each worker harness in the Herdr setup view.
 - Detect provider usage and quota limits from worker terminal screens, show reset estimates, and offer controlled same-worktree failover to another harness.
 - Set a plan-level `repo` for worker execution when the Leader starts outside a repository.
@@ -14,6 +16,7 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ### Changed
 
+- Resolve relative `@path` markers from the Leader's folder before the run's repository.
 - Choose a model and, for Codex, reasoning effort per task; select ordered fallback harnesses for each task.
 - Persist task model, effort, and fallback settings in SQLite schema v3 so they survive coordinator restarts.
 - Resolve worker and failover worktrees from the plan repository, with checks that prevent workers from starting in the home folder or outside a Git repository.
