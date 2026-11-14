@@ -18,7 +18,21 @@ Stampede's Leader–Worker coordination protocol allows each task in a plan to s
 | `repo` | `string` (optional) | Absolute path to the git repository for worker execution. | Must be an absolute POSIX path pointing to a valid git repository (never `~`). Required when Leader is outside a git repository. |
 | `base` | `string` (optional) | Local git branch that worker worktrees branch from instead of checked-out HEAD. | Must be a valid local git branch (`git rev-parse --verify refs/heads/<base>`). Uncommitted work in the main checkout is not visible to workers. |
 | `isolation` | `string` (optional) | Task isolation mode: `"worktrees"` (default) or `"tabs"`. | When omitted, defaults to `"worktrees"`. Overrides setup dialog selection. |
+| `workerPlacement` | `string` (optional) | Worker placement mode for worktree tasks: `"tabs"` (default) or `"spaces"`. | When omitted, defaults to `"tabs"`, opening worktree workers as tabs in the Leader's space. Set to `"spaces"` to open one Herdr space per worktree. Ignored for same-checkout (`"isolation": "tabs"`). Unknown values trigger validation issues. |
 | `concurrent` | `boolean` (optional) | When `true`, permits dispatching while workers from prior rounds are still running. | Requires `"worktrees"` isolation and disjoint `write_scope` globs against all still-running tasks. Defaults to `false`. |
+
+### Worker Placement (`workerPlacement` plan field)
+
+A plan may set an optional top-level `"workerPlacement"` string field (`"tabs"` or `"spaces"`):
+
+- `"tabs"` (default): Worktree workers open as tabs within the run's / Leader's space instead of creating individual spaces for each worker. Each tab's working directory is pointed to its dedicated worktree folder. If the Leader's space is no longer open at dispatch time, Stampede falls back to `space.new` and logs a warning.
+- `"spaces"`: Worktree workers open in separate Herdr spaces (one space per worktree).
+
+Unknown values are treated as plan validation issues. The chosen placement is stored per task at dispatch time so that subsequent relaunches retain the original placement mode:
+- For `"tabs"`: Reopens as a tab in the run's space if still alive, else in the task's prior space if alive, else creates a new space.
+- For `"spaces"`: Reopens in a dedicated space.
+
+Same-checkout isolation (`"isolation": "tabs"`) always runs workers as tabs in the run's space regardless of `workerPlacement`.
 
 ### Per-Task Contract Fields
 
@@ -31,7 +45,7 @@ Stampede's Leader–Worker coordination protocol allows each task in a plan to s
 | `depends_on` | `string[]` (optional) | Task IDs that must complete before this task can start. | Directed acyclic graph dependencies. |
 | `preferred_harness` | `string` (required) | Target agent harness kind (e.g. `claude`, `codex`, `agy`). | Normalized harness kind. |
 | `model` | `string` (optional) | Model ID or alias for the task's assigned harness (e.g. `sonnet`, `opus`, `haiku`, `gpt-5-codex`, `gpt-5`). | Trimmed; must match `/^[A-Za-z0-9._:\/-]{1,80}$/` (1–80 chars, alphanumeric plus `._:/-`, no whitespace or shell metacharacters). When omitted or empty, the harness default (or run-level default) applies. Invalid values trigger validation errors. |
-| `effort` | `string` (optional) | Reasoning effort level for reasoning-capable harnesses (specifically **Codex**). | Must be one of `"low"`, `"medium"`, or `"high"`. Ignored (not an error) for other harnesses. |
+| `effort` | `string` (optional) | Reasoning effort level for reasoning-capable harnesses (specifically **Codex**). | Must be one of `"low"`, `"medium"`, or `"high"`. Applies to Codex whether or not an explicit `model` is set. Ignored (not an error) for other harnesses. |
 | `fallback` / `fallback_harnesses` | `string[]` (optional) | Ordered list of alternative harness names to execute this task if the preferred harness hits a quota or usage limit. | Normalized via harness aliases (`antigravity` → `agy`). Duplicates and the task's own `preferred_harness` are automatically stripped. |
 
 ### Plan File Snapshots & Immutability
@@ -66,6 +80,7 @@ Because markdown rendering or terminal line-wrapping can distort large JSON payl
   "title": "User Authentication & Dashboard",
   "approvedByUser": true,
   "isolation": "worktrees",
+  "workerPlacement": "tabs",
   "base": "main",
   "concurrent": true,
   "tasks": [
@@ -114,10 +129,11 @@ Stampede translates the abstract `model` and `effort` task properties into CLI c
 | Harness | Normalized Kind | Model Flags | Reasoning Effort Flags | Example Generated Command Line |
 |---|---|---|---|---|
 | **Claude Code** | `claude` | `--model <model>` | N/A | `claude --model sonnet` |
-| **Codex CLI** | `codex` | `-m <model>` | `-c model_reasoning_effort=<effort>` | `codex -m gpt-5-codex -c model_reasoning_effort=high` |
+| **Codex CLI** | `codex` | `-m <model>` | `-c model_reasoning_effort=<effort>` | `codex -m gpt-5-codex -c model_reasoning_effort=high` *(or `codex -c model_reasoning_effort=high` without model)* |
 | **Antigravity CLI** | `agy` (alias `antigravity`) | `--model <model>` | N/A *(placed before `-i`)* | `agy --model gemini-3.8-flash -i` |
 | **Generic / Other** | Any other kind | None | None | *(launches default harness flags, warning logged)* |
 
+- **Codex reasoning effort without model:** `task.effort` is applied even when `model` is omitted or empty. When `preferred_harness` is `codex` and `effort` is specified (e.g. `"effort": "high"`), Stampede emits `-c model_reasoning_effort=high` without an `-m` flag, allowing Codex to use its default model with the chosen reasoning effort.
 - **Antigravity flag positioning:** Antigravity interactive sessions require `-i` (`--prompt-interactive`). When model flags are supplied, Stampede inserts `--model <model>` **before** the `-i` parameter.
 - **Unknown harnesses:** If a task specifies a `model` for an unsupported or unverified harness kind, Stampede does not fail; it emits a non-fatal warning and launches the harness with default arguments.
 
@@ -192,6 +208,9 @@ The Stampede Herdr GPUI mod (`herdr-app/mods/stampede/main.js`, opened with `Cmd
    - On any task row whose status is failed or blocked, or whose worker terminal is no longer open or alive (e.g. killed, closed, or exited due to errors like macOS EPERM), the dashboard displays a **Relaunch** button.
    - Clicking **Relaunch**:
      - Opens a fresh worker terminal for that task with the original (or current failover) harness, model, and reasoning effort.
+     - Preserves the task's stored `workerPlacement`:
+       - For `"tabs"`, reopens as a tab in the run's space if still alive, else in the task's prior space if alive, else falls back to creating a new space.
+       - For `"spaces"`, reopens in a dedicated space.
      - Reuses the existing worktree and branch if still present (or recreates the worktree from the task branch).
      - Supplies the original task request plus a resumption instruction: `"This is a relaunch of task <id>; check git status and the branch log before starting."`
      - Updates the task row (new terminal, increments `relaunchCount`, and records `relaunchedAt`).

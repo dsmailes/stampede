@@ -33,7 +33,7 @@ Stampede maps abstract `model` and `effort` task fields to native CLI flags:
 | Harness | Normalized Kind | Model Flags | Reasoning Effort Flags | Notes |
 |---|---|---|---|---|
 | **Claude Code** | `claude` | `--model <model>` | N/A | Accepts aliases (`opus`, `sonnet`, `haiku`) or full model identifiers. |
-| **Codex CLI** | `codex` | `-m <model>` | `-c model_reasoning_effort=<effort>` | `effort` must be `low`, `medium`, or `high`. |
+| **Codex CLI** | `codex` | `-m <model>` | `-c model_reasoning_effort=<effort>` | `effort` must be `low`, `medium`, or `high`; applies with or without an explicit `model`. |
 | **Antigravity CLI** | `agy` | `--model <model>` | N/A | `--model` is inserted before `-i` (`--prompt-interactive`). |
 | **Other Harnesses** | Any other kind | None | None | Logs warning; executes with default harness configuration. |
 
