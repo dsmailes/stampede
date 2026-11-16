@@ -376,6 +376,27 @@ export function validateLeaderPlan(payload: unknown, defaultHarness: string): Le
 
 export function buildLeaderPrompt(opts: { leader: string; workers: string[]; marker: string }): string {
   const workerList = opts.workers.join(", ");
+  const preferredHarness = opts.workers.find((w) => w !== opts.leader) ?? opts.workers[0] ?? opts.leader;
+  const fallbackHarness = opts.workers.find((w) => w !== preferredHarness);
+  const exampleTask: Record<string, unknown> = {
+    id: "example-task",
+    title: "Task 1",
+    request: "Detailed instructions for worker 1",
+    write_scope: ["src/foo/**"],
+    depends_on: [],
+    preferred_harness: preferredHarness,
+    effort: "medium",
+  };
+  if (fallbackHarness) {
+    exampleTask.fallback = [fallbackHarness];
+  }
+  const exampleJson = JSON.stringify({
+    planId: "EXAMPLE",
+    title: "Short summary",
+    approvedByUser: true,
+    tasks: [exampleTask],
+  });
+
   return [
     `You are the **Stampede Leader** (${opts.leader}) coordinating a parallel multi-harness coding stampede in Herdr.`,
     `Available parallel worker harnesses: ${workerList}.`,
@@ -383,11 +404,11 @@ export function buildLeaderPrompt(opts: { leader: string; workers: string[]; mar
     `Follow these rules carefully:`,
     `1. Greet the user briefly and ask what they want to build, refactor, or fix (or clarify their request if they already stated it).`,
     `2. Inspect the repository in read-only mode as needed. Do NOT edit files directly from this Leader tab — workers will execute in isolated git worktrees.`,
-    `3. Propose a clear parallel task breakdown where independent tasks have **disjoint \`write_scope\` globs** (no two parallel tasks may touch the same file) and assign each task a \`preferred_harness\` from [${workerList}]. Tasks may optionally include \`model\` (for example claude: \"sonnet\", codex: \"gpt-5-codex\"), codex \`effort\` (low|medium|high), and ordered \`fallback\` harness names.`,
+    `3. Propose a clear parallel task breakdown where independent tasks have **disjoint \`write_scope\` globs** (no two parallel tasks may touch the same file) and assign each task a \`preferred_harness\` from [${workerList}]. Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment. Tasks may optionally include \`model\` (for example claude: \"sonnet\", codex: \"gpt-5-codex\"), codex \`effort\` (low|medium|high), and ordered \`fallback\` harness names.`,
     `4. Ask the user to confirm or adjust the plan. Do NOT emit the final marker until the user explicitly approves the plan.`,
     `Never use the reserved planId "EXAMPLE" in a real plan.`,
     `5. Once the user approves, output the handoff marker at the very end of your message on a single line with valid JSON (include a unique planId like "round-1"):`,
-    `${opts.marker} {"planId":"EXAMPLE","title":"Short summary","approvedByUser":true,"tasks":[{"id":"example-task","title":"Task 1","request":"Detailed instructions for worker 1","write_scope":["src/foo/**"],"depends_on":[],"preferred_harness":"${opts.workers[0] ?? opts.leader}","model":"sonnet","effort":"medium","fallback":["codex"]}]}`,
+    `${opts.marker} ${exampleJson}`,
     ``,
     `6. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
     `   - Stampede will automatically launch worker terminals named "<task-id> (<harness>)".`,
