@@ -502,6 +502,42 @@ test("console: extractPlanMarker returns real marker when prompt precedes it due
   assert.equal((extracted as Record<string, unknown>).planId, "round-real");
 });
 
+test("console: buildLeaderPrompt instructs harness balance and generates neutral example harness and fallback", () => {
+  const marker = "STAMPEDE_PLAN_test_balance:";
+
+  // 1. Leader claude, workers [claude, codex] -> example harness codex, fallback claude
+  const promptMulti = buildLeaderPrompt({ leader: "claude", workers: ["claude", "codex"], marker });
+  assert.match(
+    promptMulti,
+    /Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment\./,
+  );
+  const lineMulti = promptMulti.split("\n").find((l) => l.startsWith(marker));
+  assert.ok(lineMulti, "Prompt should contain the format example line");
+  const planMulti = JSON.parse(lineMulti.slice(marker.length).trim());
+  assert.equal(planMulti.planId, "EXAMPLE");
+  assert.equal(planMulti.tasks[0]?.preferred_harness, "codex");
+  assert.deepEqual(planMulti.tasks[0]?.fallback, ["claude"]);
+  assert.equal("model" in planMulti.tasks[0]!, false, "Example task must not include model");
+
+  // 2. Workers [codex] -> codex with no fallback
+  const promptSingle = buildLeaderPrompt({ leader: "claude", workers: ["codex"], marker });
+  const lineSingle = promptSingle.split("\n").find((l) => l.startsWith(marker));
+  assert.ok(lineSingle, "Prompt should contain the format example line");
+  const planSingle = JSON.parse(lineSingle.slice(marker.length).trim());
+  assert.equal(planSingle.tasks[0]?.preferred_harness, "codex");
+  assert.equal("fallback" in planSingle.tasks[0]!, false, "Example task must not include fallback when no other worker");
+  assert.equal("model" in planSingle.tasks[0]!, false, "Example task must not include model");
+
+  // 3. Workers [claude] with leader claude -> first worker (claude) with no fallback
+  const promptAllLeader = buildLeaderPrompt({ leader: "claude", workers: ["claude"], marker });
+  const lineAllLeader = promptAllLeader.split("\n").find((l) => l.startsWith(marker));
+  assert.ok(lineAllLeader);
+  const planAllLeader = JSON.parse(lineAllLeader.slice(marker.length).trim());
+  assert.equal(planAllLeader.tasks[0]?.preferred_harness, "claude");
+  assert.equal("fallback" in planAllLeader.tasks[0]!, false);
+  assert.equal("model" in planAllLeader.tasks[0]!, false);
+});
+
 test("console: validateLeaderPlan and extractPlanMarker accept a marker without a planId", () => {
   const marker = "STAMPEDE_PLAN_no_plan_id:";
   const planWithoutId = {
