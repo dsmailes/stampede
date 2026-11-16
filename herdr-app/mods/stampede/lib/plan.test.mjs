@@ -36,6 +36,7 @@ import {
   taskWorkerPlacement,
   workerLaunchTarget,
   effortArgsFor,
+  harnessBalanceNote,
 } from "./plan.js";
 
 const marker = "STAMPEDE_PLAN_x:";
@@ -136,6 +137,7 @@ test("leader prompt describes file handoff and marker keys are stable", () => {
   assert.match(prompt, /isolation/);
   assert.match(prompt, /model/);
   assert.match(prompt, /fallback/);
+  assert.match(prompt, /Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment\./);
   assert.match(prompt, /gemini gemini-2.5-pro/);
   // Ensure the EXAMPLE marker line remains valid JSON on a single line
   const exampleLine = prompt.split("\n").find((l) => l.startsWith(marker));
@@ -143,6 +145,25 @@ test("leader prompt describes file handoff and marker keys are stable", () => {
   assert.doesNotThrow(() => JSON.parse(exampleLine.slice(marker.length).trim()));
   assert.equal(markerKey("x"), markerKey("x"));
   assert.notEqual(markerKey("x"), markerKey("y"));
+});
+
+test("Leader format example prefers a worker other than the Leader when possible", () => {
+  const exampleHarness = (leader, workers) => {
+    const prompt = buildLeaderPrompt(leader, workers, marker, "");
+    const line = prompt.split("\n").find((l) => l.startsWith(marker));
+    return JSON.parse(line.slice(marker.length).trim()).tasks[0].preferred_harness;
+  };
+  assert.equal(exampleHarness("claude", ["claude", "codex"]), "codex");
+  assert.equal(exampleHarness("claude", ["claude"]), "claude");
+});
+
+test("harnessBalanceNote only reports a majority skew in a multi-worker plan", () => {
+  const tasks = (harnesses) => harnesses.map((preferred_harness, i) => ({ id: `t${i}`, preferred_harness }));
+  assert.equal(harnessBalanceNote({ tasks: tasks(["claude", "codex", "claude", "codex"]), workers: ["claude", "codex"] }), null);
+  assert.equal(harnessBalanceNote({ tasks: tasks(["claude", "claude"]), workers: ["claude", "codex"] }), null);
+  assert.equal(harnessBalanceNote({ tasks: tasks(["claude", "claude", "claude"]), workers: ["claude"] }), null);
+  assert.equal(harnessBalanceNote({ tasks: tasks(["claude", "claude", "claude", "claude", "codex"]), workers: ["claude", "antigravity"] }), "claude has 4 of 5 tasks; antigravity has none");
+  assert.equal(harnessBalanceNote({ tasks: tasks(["antigravity", "antigravity", "claude"]), workers: ["claude", "codex"] }), "antigravity has 2 of 3 tasks; codex has none");
 });
 
 test("isValidModelName validates model name constraints", () => {

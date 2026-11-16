@@ -55,6 +55,7 @@ import {
   taskWorkerPlacement,
   workerLaunchTarget,
   matchLaunchedWorker,
+  harnessBalanceNote,
 } from "./lib/plan.js";
 import { resolveWorkerRepo, isHomeFolder } from "./lib/worker-folder.js";
 import {
@@ -466,6 +467,7 @@ export default class StampedeMod extends View {
     this.isolation = saved.isolation === "tabs" ? "tabs" : "worktrees";
     this.autoTrustWorktrees = saved.autoTrustWorktrees === true;
     this.autoFailover = saved.autoFailover === true;
+    this.balanceHarnesses = saved.balanceHarnesses !== false;
     this.defaultModels = sanitizeDefaultModels(saved.defaultModels);
     // Typed (non-preset) defaults stay in the chip cycle for this session.
     this.customModels = { ...this.defaultModels };
@@ -590,6 +592,7 @@ export default class StampedeMod extends View {
       isolation: this.isolation,
       autoTrustWorktrees: this.autoTrustWorktrees === true,
       autoFailover: this.autoFailover === true,
+      balanceHarnesses: this.balanceHarnesses !== false,
       defaultModels: { ...this.defaultModels },
     });
   }
@@ -620,6 +623,12 @@ export default class StampedeMod extends View {
 
   toggleAutoFailover(cx) {
     this.autoFailover = !this.autoFailover;
+    this.saveSetup();
+    cx.notify();
+  }
+
+  toggleBalanceHarnesses(cx) {
+    this.balanceHarnesses = !this.balanceHarnesses;
     this.saveSetup();
     cx.notify();
   }
@@ -2806,6 +2815,9 @@ export default class StampedeMod extends View {
     const readLine = readNotes.length ? `${readText} · ${readNotes.join(" · ")}` : readText;
     const red = t.ansi1 ?? t.blocked;
     const yellow = t.ansi3 ?? t.working;
+    const balanceNote = this.balanceHarnesses
+      ? harnessBalanceNote({ tasks: activeRun.tasks ?? [], workers: activeRun.workers ?? [] })
+      : null;
     const issue = activeRun.markerIssue;
     const overlaps = Array.isArray(activeRun.scopeOverlaps) ? activeRun.scopeOverlaps : [];
     const notice = (id, color, title, lines) =>
@@ -2852,6 +2864,9 @@ export default class StampedeMod extends View {
               .on_click(() => openOverlay({ mod: "stampede", kind: "dialog", width: 660, height: 580, props: { mode: "setup" } }))
               .child("Configure…"),
           ),
+      )
+      .when(Boolean(balanceNote), (el) =>
+        el.child(div().id("stampede-harness-balance").text_size(11).text_color(yellow).truncate().child(balanceNote)),
       )
       .when(!isLivePhase(activeRun.phase), (el) =>
         el.child(div().text_size(11.5).text_color(t.muted).child(`This run has ended (${activeRun.phase}). Start a new one from Configure…`)),
@@ -3495,6 +3510,32 @@ export default class StampedeMod extends View {
           )
           .child(div().text_size(12).text_color(t.foreground).child("Auto-failover on usage limits"))
           .child(div().text_size(10.5).text_color(t.dim).truncate().child("switches a limited worker to its fallback harness, max 2 per task; off = Switch button")),
+      )
+      .child(
+        h_flex()
+          .id("balance-harnesses-toggle")
+          .px(10)
+          .py(6)
+          .gap(8)
+          .rounded(7)
+          .bg(t.raised)
+          .items_center()
+          .cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.toggleBalanceHarnesses(cx))
+          .child(
+            div()
+              .px(6)
+              .py(1)
+              .rounded(4)
+              .text_size(10.5)
+              .font_semibold()
+              .bg(this.balanceHarnesses ? t.accent : t.surface)
+              .text_color(this.balanceHarnesses ? t.accent_foreground : t.muted)
+              .child(this.balanceHarnesses ? "On" : "Off"),
+          )
+          .child(div().text_size(12).text_color(t.foreground).child("Balance harnesses"))
+          .child(div().text_size(10.5).text_color(t.dim).truncate().child("shows a note when one harness gets most tasks; never reassigns")),
       )
       .child(
         div()
