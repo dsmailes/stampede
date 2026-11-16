@@ -465,6 +465,7 @@ const HARNESS_MODEL_EXAMPLES = {
 };
 
 export function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
+  const exampleHarness = workerKeys.find((key) => key !== leaderKey) ?? workerKeys[0] ?? leaderKey;
   const wList = workerKeys.join(", ");
   const modelExamples = workerKeys.length
     ? workerKeys.map((w) => `${w} ${HARNESS_MODEL_EXAMPLES[w] ?? "default"}`).join(", ")
@@ -473,12 +474,12 @@ export function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
     `You are the Stampede Leader (${leaderKey}) coordinating a parallel multi-harness coding stampede in Herdr.`,
     `Available parallel worker harnesses: ${wList}.`, ``, `Follow these steps:`,
     `1. Inspect the repository in read-only mode (do not edit files in this Leader tab).`,
-    `2. Propose a parallel task breakdown where independent tasks have disjoint write_scope globs and assign each task a preferred_harness from [${wList}]. Tasks can optionally specify "model" (e.g. ${modelExamples}), "effort" (codex only: low|medium|high), and "fallback" (ordered alternative harnesses).`,
+    `2. Propose a parallel task breakdown where independent tasks have disjoint write_scope globs and assign each task a preferred_harness from [${wList}]. Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment. Tasks can optionally specify "model" (e.g. ${modelExamples}), "effort" (codex only: low|medium|high), and "fallback" (ordered alternative harnesses).`,
     `3. Ask the user to confirm or adjust the plan. Do NOT emit the handoff marker until the user explicitly approves.`,
-    `4. Once approved, write the plan JSON to .stampede/plan-<planId>.json in the repository. Print the marker with that short repo-relative path on one line as the last line of your reply, then stop: ${marker} @.stampede/plan-<planId>.json. The file must be inside the repository or ~/.herdr. Inline markers must fit on one screen (under ~40 lines) and contain no backslashes (Markdown strips them).`,
+    `4. Once approved, write plan JSON to .stampede/plan-<planId>.json. Print the marker with that short repo-relative path on one line as the last line of your reply, then stop: ${marker} @.stampede/plan-<planId>.json. Keep file in repo or ~/.herdr. Inline markers fit ~40 lines and have no backslashes (Markdown strips them).`,
     `An optional "isolation" plan field may be "tabs" or "worktrees". Worktrees branch from the checked-out branch (or plan "base"), so workers cannot see uncommitted work in the main checkout. Plans may set "repo" (absolute path of the git repository the workers should work in); it is required when your folder is not a git repository.`,
     `Format example only: never use planId "${EXAMPLE_PLAN_ID}" or task id "example-task" (Stampede ignores planId ${EXAMPLE_PLAN_ID}):`,
-    `${marker} {"planId":"${EXAMPLE_PLAN_ID}","title":"Short summary","approvedByUser":true,"tasks":[{"id":"example-task","title":"Example task","request":"Detailed instructions for the worker","write_scope":["src/foo/**"],"preferred_harness":"${workerKeys[0] ?? leaderKey}"}]}`,
+    `${marker} {"planId":"${EXAMPLE_PLAN_ID}","title":"Short summary","approvedByUser":true,"tasks":[{"id":"example-task","title":"Example task","request":"Detailed instructions for the worker","write_scope":["src/foo/**"],"preferred_harness":"${exampleHarness}"}]}`,
     ``, `5. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
     `   - Stampede will automatically launch worker terminals named "<task-id> (<harness>)".`,
     `   - Run \`hc ls\` to identify their terminal IDs, then start a background watcher for each with \`hc wait <t>\`.`,
@@ -490,6 +491,21 @@ export function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
   ];
   if (userGoal && userGoal.trim()) lines.push(``, `User's initial goal: ${userGoal.trim()}`);
   return lines.join("\n");
+}
+
+/** Returns an advisory note when one harness receives most of a sufficiently large plan. */
+export function harnessBalanceNote({ tasks, workers } = {}) {
+  if (!Array.isArray(tasks) || tasks.length < 3 || !Array.isArray(workers) || new Set(workers).size < 2) return null;
+  const counts = new Map();
+  for (const task of tasks) {
+    const harness = String(task?.preferred_harness ?? task?.harness ?? "").trim();
+    if (harness) counts.set(harness, (counts.get(harness) ?? 0) + 1);
+  }
+  const skewed = [...counts].find(([, count]) => count > tasks.length / 2);
+  if (!skewed) return null;
+  const [harness, count] = skewed;
+  const unassigned = [...new Set(workers)].filter((worker) => !counts.has(worker));
+  return `${harness} has ${count} of ${tasks.length} tasks${unassigned.length ? `; ${unassigned.join(", ")} ${unassigned.length === 1 ? "has" : "have"} none` : ""}`;
 }
 
 export function buildWorkerPrompt(task, baseBranch, sameCheckout) {
