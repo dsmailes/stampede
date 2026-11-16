@@ -170,7 +170,14 @@ The Stampede Herdr GPUI mod (`herdr-app/mods/stampede/main.js`, opened with `Cmd
    - When **OFF**, workers encountering usage limits enter an alert state and wait for manual user confirmation before switching.
    - When **ON**, Stampede immediately initiates same-worktree failover upon detecting an exhausted limit.
 
-3. **Show Dashboard Button ("Show dashboard"):**
+3. **Balance Harnesses Toggle:**
+   - Setup view toggle, stored with the other setup settings (defaults to **ON**).
+   - When **ON**, the live dashboard shows a yellow note under the header if a plan of 3 or more tasks gives one harness more than half of them (for example, "claude has 4 of 5 tasks; codex has none").
+   - The note is a warning only. Stampede never reassigns tasks; edit the plan with the Leader if you want a different spread.
+   - When **OFF**, no note is shown.
+   - Independently of this setting, the Leader prompt asks the Leader to assign harnesses by fit, spread the work, not favour its own harness, and give a one-line reason for each assignment. Tasks without `preferred_harness` are spread round-robin across the selected workers.
+
+4. **Show Dashboard Button ("Show dashboard"):**
    - When the setup dialog is opened (`Cmd+Shift+S`) in a space that contains an active live run (in the `planning` or `running` phase), a **Show dashboard** button appears near the top of the dialog.
    - Clicking **Show dashboard** focuses the existing dashboard pane if already open, or splits right of the Leader's pane to reopen the dashboard (or opens a new tab if the Leader pane was closed), and closes the setup overlay.
    - This provides a direct way to reopen or reload a run's dashboard at any time, such as after reinstalling or upgrading the mod, or if the dashboard pane was accidentally closed. (Pressing `Cmd+Shift+S` opens the setup dialog; clicking **Show dashboard** restores the live run's dashboard.)
