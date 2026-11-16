@@ -13,6 +13,10 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 - The Leader prompts in the Herdr mod and the CLI tell the Leader to assign harnesses by fit, spread the work, not favour its own harness, and give a one-line reason for each assignment.
 - The Leader prompts' format example now uses a worker other than the Leader's harness where one exists; the CLI example no longer pairs it with a fixed model and fallback.
 
+### Fixed
+
+- Read a plan marker whose `@path` was wrapped whole onto the line after the token (the line ending at the token was left empty), instead of reporting the handoff as unreadable.
+
 ## [0.2.1] - 2026-11-14
 
 ### Fixed

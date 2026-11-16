@@ -68,6 +68,19 @@ test("wrapped @path: Claude Code screen with ⏺ and two-space indent", () => {
     refs: ["/Users/me/.herdr/stampede-plans/stampede-round-7.json", "/Users/me/.herdr/"],
   });
 });
+test("wrapped @path: whole path pushed onto the line after the token (round-17 screen)", () => {
+  const screen = `${fileMarker}\n  @/Users/me/.herdr/stampede-plans/ghostwriter-round-17.json\n\n✻ Crunched for 17s · done`;
+  assert.deepEqual(extractPlanMarker(screen, fileMarker), {
+    status: "file",
+    ref: "/Users/me/.herdr/stampede-plans/ghostwriter-round-17.json",
+    refs: ["/Users/me/.herdr/stampede-plans/ghostwriter-round-17.json"],
+  });
+  // The pushed-down path can itself wrap.
+  const twice = `⏺ ${fileMarker}\n  @/Users/me/.herdr/stampede-plans/\n  ghostwriter-round-17.json\n`;
+  assert.equal(extractPlanMarker(twice, fileMarker).refs[0], "/Users/me/.herdr/stampede-plans/ghostwriter-round-17.json");
+  // A blank token line followed by prose is still unreadable, not a file marker.
+  assert.equal(extractPlanMarker(`${fileMarker}\n  see the plan above\n`, fileMarker).status, "unreadable");
+});
 test("wrapped @path: three-line wrap joins up to three continuation lines, longest first", () => {
   const screen = `⏺ ${fileMarker} @/Users/me/\n  .herdr/stampede-\n  plans/stampede-\n  round-7.json\n  extra-token`;
   assert.deepEqual(extractPlanMarker(screen, fileMarker).refs, [

@@ -134,9 +134,15 @@ export function extractPlanMarker(text, prefix) {
     const afterLines = after.split(/\r?\n/);
     const firstLine = afterLines[0] ?? "";
     if (/^\s*`<|^\s*<single-line/i.test(firstLine)) continue;
-    const file = firstLine.match(/^\s*@([^\s]+)/);
+    // A long @path can be wrapped whole onto the next line, leaving nothing after the token.
+    let refLine = firstLine, refAt = 0;
+    if (!stripGutters(firstLine)) {
+      const next = afterLines.findIndex((line, i) => i > 0 && stripGutters(line));
+      if (next > 0 && stripGutters(afterLines[next]).startsWith("@")) { refLine = stripGutters(afterLines[next]); refAt = next; }
+    }
+    const file = refLine.match(/^\s*@([^\s]+)/);
     if (file) {
-      const refs = wrappedRefCandidates(file[1], firstLine.slice(file[0].length), afterLines.slice(1));
+      const refs = wrappedRefCandidates(file[1], refLine.slice(file[0].length), afterLines.slice(refAt + 1));
       return { status: "file", ref: file[1], refs };
     }
     const brace = after.indexOf("{");
