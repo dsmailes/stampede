@@ -198,6 +198,16 @@ STAMPEDE_PLAN_7b82f1c0: @.stampede/plan-round-1.json
 
 ---
 
+## Choosing Harnesses
+
+Stampede does not favour any harness, and the Leader is asked not to either:
+
+- **Leader prompt:** the Leader is told to assign harnesses by fit, spread the work across the selected workers, not favour its own harness, and give a one-line reason for each assignment. The prompt's format example uses a worker other than the Leader's harness where one exists.
+- **Balance harnesses (dashboard setting, default on):** when a plan has 3 or more tasks and one harness gets more than half of them, the dashboard shows a yellow note under the header (for example, "claude has 4 of 5 tasks; codex has none"). The note is a warning only: Stampede never reassigns tasks. Turn the setting off in the setup view to hide the note.
+- **No `preferred_harness`:** tasks without one are spread round-robin across the selected workers.
+
+---
+
 ## Model Selection, Fallback & Usage-Limit Failover
 
 Stampede supports per-task and run-level model configuration, automatic CLI flag generation, active usage-limit detection, and safe failover to alternative harnesses.

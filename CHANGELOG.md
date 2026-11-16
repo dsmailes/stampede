@@ -4,6 +4,15 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ## [Unreleased]
 
+### Added
+
+- "Balance harnesses" setup setting (default on): the dashboard shows a note when one harness has more than half of a plan of 3 or more tasks. It warns only and never reassigns tasks.
+
+### Changed
+
+- The Leader prompts in the Herdr mod and the CLI tell the Leader to assign harnesses by fit, spread the work, not favour its own harness, and give a one-line reason for each assignment.
+- The Leader prompts' format example now uses a worker other than the Leader's harness where one exists; the CLI example no longer pairs it with a fixed model and fallback.
+
 ## [0.2.1] - 2026-11-14
 
 ### Fixed
