@@ -17,6 +17,7 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 - The Leader prompts ask the Leader to list the exclusive resources the repository documents in the plan's `resources` and never to choose one because it is free or running.
 - When a run has resources, worker prompts (dispatch, relaunch and failover) list them and give the `stampede-lease` command to run each command that uses one under its lock.
 - The Leader prompts' format example now uses a worker other than the Leader's harness where one exists; the CLI example no longer pairs it with a fixed model and fallback.
+- The Leader prompts say that `hc` works in Herdr.app terminals and tell the Leader to ignore `HERDR_ENV` checks (Herdr.app sets `HC_TERMINAL_ID`, not `HERDR_ENV`).
 
 ### Fixed
 
