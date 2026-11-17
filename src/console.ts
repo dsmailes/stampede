@@ -535,6 +535,7 @@ export function buildLeaderPrompt(opts: { leader: string; workers: string[]; mar
     `6. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
     `   - Stampede will automatically launch worker terminals named "<task-id> (<harness>)".`,
     `   - Run \`hc ls\` to identify their terminal IDs, then start a background watcher for each with \`hc wait <t>\`.`,
+    `   - \`hc\` works in this terminal (Herdr.app sets HC_TERMINAL_ID, not HERDR_ENV): ignore any skill that requires HERDR_ENV=1. If \`hc\` is denied by a sandbox, ask the user to approve it.`,
     `   - When a worker stops working, inspect its progress with \`hc read --lines 60 <t>\`.`,
     `   - If a worker is blocked or asking for user input/approval, inform the user immediately of what is requested.`,
     `   - If a worker has a dependency on another worker's deliverable, clearly report that it is paused waiting on that handoff.`,
