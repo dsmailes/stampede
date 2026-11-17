@@ -56,6 +56,11 @@ import {
   workerLaunchTarget,
   matchLaunchedWorker,
   harnessBalanceNote,
+  resolveLeaseRoot,
+  leaseScriptPath,
+  resourceConflicts,
+  resourceLockName,
+  formatResources,
 } from "./lib/plan.js";
 import { resolveWorkerRepo, isHomeFolder } from "./lib/worker-folder.js";
 import {
@@ -66,6 +71,7 @@ import {
   startRunInSpace,
   endRun,
   pollableRuns,
+  listRuns,
   resolveLeaderTerminal,
   recordRead,
   adoptLeaderRun,
@@ -468,6 +474,8 @@ export default class StampedeMod extends View {
     this.autoTrustWorktrees = saved.autoTrustWorktrees === true;
     this.autoFailover = saved.autoFailover === true;
     this.balanceHarnesses = saved.balanceHarnesses !== false;
+    // Optional lock folder for resource leases; no setup UI yet, so it is only read and kept.
+    this.leaseRoot = typeof saved.leaseRoot === "string" && saved.leaseRoot.trim() ? saved.leaseRoot.trim() : null;
     this.defaultModels = sanitizeDefaultModels(saved.defaultModels);
     // Typed (non-preset) defaults stay in the chip cycle for this session.
     this.customModels = { ...this.defaultModels };
@@ -594,6 +602,7 @@ export default class StampedeMod extends View {
       autoFailover: this.autoFailover === true,
       balanceHarnesses: this.balanceHarnesses !== false,
       defaultModels: { ...this.defaultModels },
+      ...(this.leaseRoot ? { leaseRoot: this.leaseRoot } : {}),
     });
   }
 
@@ -1512,6 +1521,31 @@ export default class StampedeMod extends View {
     return h;
   }
 
+  /**
+   * The lease details workers get for a plan's resources ({ resources, script, root }), or null.
+   * Root: $STAMPEDE_LEASE_ROOT on the run's machine, else setup leaseRoot, else ~/.herdr/leases.
+   */
+  async leaseFor(resources, machine, cx = null) {
+    if (!resources || !Object.keys(resources).length) return null;
+    const userHome = await this.homeOn(machine ?? null, cx).catch(() => home());
+    let envRoot = null;
+    try {
+      const res = await withTimeout(cx, exec("printenv", ["STAMPEDE_LEASE_ROOT"], { on: machine ?? undefined, timeout: IO_TIMEOUT_MS }), "reading STAMPEDE_LEASE_ROOT");
+      envRoot = res.code === 0 ? res.stdout.trim() : null;
+    } catch (e) {
+      warn("reading STAMPEDE_LEASE_ROOT failed:", String(e));
+    }
+    const setupRoot = typeof (shared(SETUP_KEY) ?? {}).leaseRoot === "string" ? shared(SETUP_KEY).leaseRoot : this.leaseRoot;
+    return { resources, script: leaseScriptPath(userHome), root: resolveLeaseRoot({ envRoot, setupRoot, userHome }) };
+  }
+
+  /** The stored lease for a task's prompt (relaunch and failover reuse the run's resources). */
+  leaseOfRun(r, task = null) {
+    const resources = task?.resources ?? r?.resources;
+    if (!resources || !r?.leaseScript || !r?.leaseRoot) return null;
+    return { resources, script: r.leaseScript, root: r.leaseRoot };
+  }
+
   async dispatchWorkers(runId, plan, planId, cx, markerIds = [], snapshot = null) {
     if (this.dispatching.has(runId)) return;
     const current = getRun(store, runId);
@@ -1560,6 +1594,8 @@ export default class StampedeMod extends View {
           return;
         }
       }
+      // The plan's resources (already substituted into requests) and their lock; stored on the run for relaunch and failover.
+      const lease = await this.leaseFor(plan.resources, current.machine, cx);
       // Re-read after the git checks; the record may have moved on.
       const latestBefore = getRun(store, runId);
       if (!latestBefore || !isLivePhase(latestBefore.phase)) return;
@@ -1567,7 +1603,7 @@ export default class StampedeMod extends View {
       const latestIds = Array.isArray(latestBefore.dispatchedPlanIds) ? latestBefore.dispatchedPlanIds : [];
       if (latestIds.includes(planId)) return;
       const current2 = place.source === "plan" ? { ...latestBefore, repo: place.repo, repoName: place.repoName } : latestBefore;
-      return await this.dispatchResolved(runId, current2, plan, planId, latestIds, cx, markerIds);
+      return await this.dispatchResolved(runId, current2, plan, planId, latestIds, cx, markerIds, lease);
     } finally {
       this.releaseGuard(this.dispatching, runId, since);
     }
@@ -1641,7 +1677,7 @@ export default class StampedeMod extends View {
   }
 
   /** Dispatch body; `this.dispatching` already holds runId and dispatchWorkers releases it. */
-  async dispatchResolved(runId, current, plan, planId, dispatchedIds, cx, markerIds = []) {
+  async dispatchResolved(runId, current, plan, planId, dispatchedIds, cx, markerIds = [], lease = null) {
     // Isolation comes from the plan field or the run, never from the request wording.
     const isolation = resolveIsolation(current, plan);
     const wantsSameCheckout = isolation === "tabs";
@@ -1672,6 +1708,8 @@ export default class StampedeMod extends View {
 
     const updated = {
       ...current,
+      resources: lease ? lease.resources : null,
+      ...(lease ? { leaseScript: lease.script, leaseRoot: lease.root } : {}),
       dispatched: true,
       dispatchedPlanIds: [...dispatchedIds, planId],
       dispatchedMarkers: addDispatchedMarkers(current.dispatchedMarkers, markerIds, planId),
@@ -1732,6 +1770,7 @@ export default class StampedeMod extends View {
           branch: `stampede/${id}`,
           sameCheckout: wantsSameCheckout,
           workerPlacement: placement,
+          ...(lease ? { resources: lease.resources } : {}),
         };
       })],
     };
@@ -1755,7 +1794,7 @@ export default class StampedeMod extends View {
       for (const task of newTasks) {
         const agentObj = this.agentFor(task.preferred_harness);
         task.baseBranch = baseBranch;
-        const workerPrompt = buildWorkerPrompt(task, baseBranch, wantsSameCheckout);
+        const workerPrompt = buildWorkerPrompt(task, baseBranch, wantsSameCheckout, lease);
 
         if (wantsSameCheckout) {
           const res = run("tab.new", {
@@ -2391,7 +2430,7 @@ export default class StampedeMod extends View {
           `Note: a previous agent (${old}) hit a usage limit partway through this task.`,
           `Run git status and git diff first, keep any good in-progress work, and continue from there. Do not reset the worktree.`,
           ``,
-          buildWorkerPrompt(task, baseBranch, sameCheckout),
+          buildWorkerPrompt(task, baseBranch, sameCheckout, this.leaseOfRun(r, task)),
         ].join("\n");
         const tabName = `${taskId} (${target})`;
         const res = run("tab.new", {
@@ -2544,7 +2583,7 @@ export default class StampedeMod extends View {
           ...latestTask,
           request: `${latestTask.request ?? ""}\nThis is a relaunch of task ${taskId}; check git status and the branch log before starting.`,
         };
-        const prompt = buildWorkerPrompt(promptTask, baseBranch, sameCheckout);
+        const prompt = buildWorkerPrompt(promptTask, baseBranch, sameCheckout, this.leaseOfRun(latestRun, latestTask));
         const tabName = `${taskId} (${harness})`;
         const argv = argvForTask(this.agentFor(harness), latestTask);
         const liveSpaces = spaces();
@@ -2820,6 +2859,11 @@ export default class StampedeMod extends View {
       : null;
     const issue = activeRun.markerIssue;
     const overlaps = Array.isArray(activeRun.scopeOverlaps) ? activeRun.scopeOverlaps : [];
+    // Warn only: another live run in another space holds one of this run's resource locks.
+    const resourcesText = formatResources(activeRun.resources);
+    const conflicts = isLivePhase(activeRun.phase) ? resourceConflicts({ run: activeRun, runs: listRuns(store) }) : [];
+    const shortValue = (v) => (v.length > 12 ? `${v.slice(0, 4)}…` : v);
+    const conflictText = (c) => `${c.name} ${shortValue(c.value)} (space ${spaces().find((s) => s.id === c.otherSpaceId)?.name ?? c.otherSpaceId ?? "?"})`;
     const notice = (id, color, title, lines) =>
       v_flex()
         .id(id)
@@ -2848,7 +2892,8 @@ export default class StampedeMod extends View {
               .min_w(0)
               .child(div().text_size(14.5).font_semibold().text_color(t.foreground).child("Stampede Live Coordinator"))
               .child(div().text_size(11).text_color(t.muted).truncate().child(`${activeRun.repoName} · space ${spaceName} · Leader ${activeRun.leader}${leaderTerm ? ` (${leaderTerm})` : ""} · Workers: ${(activeRun.workers ?? []).join(", ")}`))
-              .child(div().text_size(10.5).text_color(t.dim).truncate().child(`Run ${activeRun.id} · ${activeRun.phase} · ${readLine}`)),
+              .child(div().text_size(10.5).text_color(t.dim).truncate().child(`Run ${activeRun.id} · ${activeRun.phase} · ${readLine}`))
+              .when(Boolean(resourcesText), (el) => el.child(div().id("stampede-resources").text_size(10.5).text_color(t.muted).truncate().child(`Resources: ${resourcesText}`))),
           )
           .child(
             div()
@@ -2889,6 +2934,11 @@ export default class StampedeMod extends View {
       )
       .when(Boolean(issue), (el) =>
         el.child(notice("stampede-marker-issue", issue?.notify ? red : yellow, issue?.message ?? "", [issue?.detail])),
+      )
+      .when(conflicts.length > 0, (el) =>
+        el.child(notice("stampede-resource-conflict", yellow, `Resource also used by another run: ${conflicts.length ? conflictText(conflicts[0]) : ""}`,
+          conflicts.slice(1, 6).map(conflictText)
+            .concat([`Shared locks: ${[...new Set(conflicts.map((c) => resourceLockName(c.name, c.value)))].join(", ")}. Warning only; dispatch is not held.`]))),
       )
       .when(overlaps.length > 0, (el) =>
         el.child(notice("stampede-overlaps", yellow, `write_scope overlaps (${overlaps.length}); dispatched anyway`,

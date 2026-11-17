@@ -17,6 +17,13 @@ import {
   resolveIsolation,
   findScopeOverlaps,
   buildLeaderPrompt,
+  buildWorkerPrompt,
+  normalizePlanResources,
+  resourceLockName,
+  substituteResources,
+  resourceConflicts,
+  resolveLeaseRoot,
+  leaseScriptPath,
   markerKey,
   canonicalPlanId,
   argvForTask,
@@ -613,7 +620,7 @@ test("Leader prompt says workers branch from the checked-out branch (or base)", 
   const prompt = buildLeaderPrompt("claude", ["codex"], marker, "");
   assert.match(prompt, /branch from the checked-out branch \(or plan "base"\)/);
   assert.match(prompt, /uncommitted work/);
-  assert.ok(prompt.length < 2700, `prompt grew to ${prompt.length}`);
+  assert.ok(prompt.length < 2850, `prompt grew to ${prompt.length}`);
 });
 
 test("workerPlacement: defaults to tabs, accepts spaces, rejects unknown values as a plan issue", () => {
@@ -732,4 +739,97 @@ test("matchLaunchedWorker: no match returns null", () => {
   assert.equal(matchLaunchedWorker({ spaces: launchSpaces, terminals: [{ terminal: "w1", tab: "t1", cwd: null }], tabName: "a (claude)", folder: "/wt/a" }), null);
   assert.equal(matchLaunchedWorker({ spaces: launchSpaces, terminals: launchTerms, tabName: "a (claude)", folder: "" }), null);
   assert.equal(matchLaunchedWorker(), null);
+});
+
+const UDID = "14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E";
+const resPlan = (extra = {}, task = {}) => ({ approvedByUser: true, tasks: [{ id: "a", request: "r", write_scope: ["a/**"], ...task }], ...extra });
+
+test("resources: valid resources are kept and placeholders substituted in title and request", () => {
+  const out = validatePlan(resPlan({ resources: { simulator: UDID, port: "3001" } }, {
+    title: "Test on {{resource:simulator}}",
+    request: "Boot {{resource:simulator}} and serve on {{resource:port}}; then reuse {{resource:simulator}}.",
+  }));
+  assert.equal(out.ok, true, out.error);
+  assert.deepEqual(out.plan.resources, { simulator: UDID, port: "3001" });
+  assert.equal(out.plan.tasks[0].title, `Test on ${UDID}`);
+  assert.equal(out.plan.tasks[0].request, `Boot ${UDID} and serve on 3001; then reuse ${UDID}.`);
+  assert.equal(substituteResources("{{resource:a}}{{resource:b}}", { a: "1", b: "2" }), "12");
+});
+
+test("resources: a bad name or value is a validation error", () => {
+  for (const resources of [[], "sim", 7, { "1sim": "x" }, { "si m": "x" }, { ["a".repeat(41)]: "x" }, { sim: "" }, { sim: 5 },
+    { sim: "x".repeat(201) }, { sim: "a\nb" }, { sim: "a\\b" }]) {
+    const out = validatePlan(resPlan({ resources }));
+    assert.equal(out.ok, false, JSON.stringify(resources));
+    assert.match(out.error, /resources/);
+  }
+  assert.equal(normalizePlanResources({ ["a".repeat(40)]: "x".repeat(200) }).ok, true);
+});
+
+test("resources: an unknown placeholder errors and lists the known names", () => {
+  const out = validatePlan(resPlan({ resources: { simulator: UDID, port: "3001" } }, { request: "use {{resource:emulator}}" }));
+  assert.equal(out.ok, false);
+  assert.match(out.error, /tasks\[0\].*unknown resource "emulator".*known: simulator, port/);
+  const none = validatePlan(resPlan({}, { request: "use {{resource:simulator}}" }));
+  assert.equal(none.ok, false);
+  assert.match(none.error, /known: none/);
+});
+
+test("resources: a plan without resources is unchanged", () => {
+  const payload = resPlan({ title: "T" }, { request: "plain {{not a placeholder}}" });
+  const out = validatePlan(payload);
+  assert.equal(out.ok, true);
+  assert.equal("resources" in out.plan, false);
+  assert.equal(out.plan.tasks[0].request, "plain {{not a placeholder}}");
+  assert.equal("resources" in validatePlan(resPlan({ resources: {} })).plan, false);
+});
+
+test("resourceLockName sanitises and keeps simulator-<UDID>", () => {
+  assert.equal(resourceLockName("simulator", UDID), `simulator-${UDID}`);
+  assert.equal(resourceLockName("port", "3001"), "port-3001");
+  assert.equal(resourceLockName("db", "postgres://u@h:5432/x y"), "db-postgres___u_h_5432_x_y");
+  assert.equal(resourceLockName("emulator", "emulator-5554"), "emulator-emulator-5554");
+  assert.equal(resourceLockName("p", "v".repeat(300)).length, 100);
+});
+
+test("lease root and script path follow the lock folder rule", () => {
+  assert.equal(resolveLeaseRoot({ envRoot: "/env/leases/", setupRoot: "/setup", userHome: "/Users/me" }), "/env/leases");
+  assert.equal(resolveLeaseRoot({ envRoot: "", setupRoot: "/setup", userHome: "/Users/me" }), "/setup");
+  assert.equal(resolveLeaseRoot({ userHome: "/Users/me/" }), "/Users/me/.herdr/leases");
+  assert.equal(leaseScriptPath("/Users/me"), "/Users/me/.config/herdr-app/mods/stampede/bin/stampede-lease");
+});
+
+test("worker prompt lists resources and the lock line only when the run has resources", () => {
+  const task = { id: "t", title: "T", request: "do it", write_scope: ["a/**"] };
+  for (const same of [true, false]) {
+    const plain = buildWorkerPrompt(task, "main", same);
+    assert.doesNotMatch(plain, /Resources for this run|stampede-lease/);
+    assert.equal(buildWorkerPrompt(task, "main", same, null), plain);
+    assert.equal(buildWorkerPrompt(task, "main", same, { resources: {}, script: "/s", root: "/r" }), plain);
+  }
+  const script = leaseScriptPath("/Users/me");
+  const one = buildWorkerPrompt(task, "main", false, { resources: { simulator: UDID }, script, root: "/L" });
+  assert.match(one, new RegExp(`Resources for this run \\(use only these; never another run's or project's\\): simulator=${UDID}`));
+  assert.ok(one.includes(`Run every command that uses one under its host-wide lock: sh ${script} --root /L simulator-${UDID} -- <command>. Sandboxed harnesses need write access to /L.`));
+  assert.ok(one.indexOf("Resources for this run") < one.indexOf("Task instructions:"));
+  const two = buildWorkerPrompt(task, "main", true, { resources: { simulator: UDID, port: "3001" }, script, root: "/My Leases" });
+  assert.match(two, /simulator=14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E, port=3001/);
+  assert.ok(two.includes(`--root '/My Leases' <lockName> -- <command> (lockName: simulator-${UDID} for simulator, port-3001 for port)`));
+});
+
+test("resourceConflicts warns about live runs in other spaces holding the same lock", () => {
+  const run = { id: "r1", spaceId: "s1", phase: "running", resources: { simulator: UDID, port: "3001" } };
+  assert.deepEqual(resourceConflicts({ run, runs: [run] }), []);
+  assert.deepEqual(resourceConflicts({ run: { ...run, resources: undefined }, runs: [run] }), []);
+  const other = { id: "r2", spaceId: "s2", phase: "planning", resources: { simulator: UDID } };
+  assert.deepEqual(resourceConflicts({ run, runs: [run, other] }), [{ name: "simulator", value: UDID, otherRunId: "r2", otherSpaceId: "s2" }]);
+  for (const phase of ["done", "cancelled", "replaced"]) assert.deepEqual(resourceConflicts({ run, runs: [{ ...other, phase }] }), []);
+  assert.deepEqual(resourceConflicts({ run, runs: [{ ...other, resources: { simulator: "OTHER-UDID", port: "3002" } }] }), []);
+  assert.deepEqual(resourceConflicts({ run, runs: [{ ...other, spaceId: "s1" }] }), []);
+});
+
+test("Leader prompt asks for plan resources and never a merely free one", () => {
+  const prompt = buildLeaderPrompt("claude", ["codex"], marker, "");
+  const step2 = prompt.split("\n").find((l) => l.startsWith("2. "));
+  assert.ok(step2.includes(`If the repository documents exclusive resources (simulators, emulators, devices, ports, test databases), list the ones this plan uses in a plan-level "resources" object and refer to them in requests as {{resource:NAME}}; never choose one just because it is free or running.`));
 });
