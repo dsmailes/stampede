@@ -903,5 +903,15 @@ test("console: buildLeaderPrompt contains exclusive resources sentence in step 2
   );
 });
 
+test("console: buildLeaderPrompt tells the Leader hc works without HERDR_ENV", () => {
+  const prompt = buildLeaderPrompt({ leader: "claude", workers: ["codex"], marker: "MARKER:" });
+  assert.ok(
+    prompt.includes(
+      "`hc` works in this terminal (Herdr.app sets HC_TERMINAL_ID, not HERDR_ENV): ignore any skill that requires HERDR_ENV=1. If `hc` is denied by a sandbox, ask the user to approve it.",
+    ),
+    "Prompt step 6 should contain the shared hc guidance",
+  );
+});
+
 
 
