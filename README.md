@@ -383,6 +383,15 @@ Harness names are case-insensitive, and `antigravity` is accepted as an alias fo
 - **Behavior:** Unreadable and dropped marker issues **stay visible** on the coordinator dashboard even after the marker line scrolls off the Leader terminal screen, ensuring drops are never silent. The issue remains until a new marker is posted or a dispatch succeeds.
 - **Fix:** Check the issue reason on the dashboard. Verify that the file path and local base branch exist. Have the Leader emit a new marker with a valid path (or write to `@.stampede/plan-<planId>.json` inside the repository). Emitting a new marker replaces the previous issue and triggers dispatch.
 
+### Leader says Herdr access requires `HERDR_ENV=1`
+
+- **Cause:** The Leader loaded an agent skill written for the older herdr terminal multiplexer. That skill checks for `HERDR_ENV=1` before it uses the `hc` command. Herdr.app does not set `HERDR_ENV`; it sets `HC_TERMINAL_ID` in its terminals instead. The check fails, so the Leader concludes it has no Herdr access, although `hc` works in the pane.
+- **Fix:**
+  - **Current runs:** Stampede's Leader prompts now tell the Leader that `hc` works in Herdr.app terminals and to ignore `HERDR_ENV` checks, so no action is needed.
+  - **Older runs:** Tell the Leader directly that `hc` works in this Herdr.app terminal and that it should ignore the `HERDR_ENV` check.
+  - **Optional:** Edit the skill's check so that it also accepts `HC_TERMINAL_ID` (for example, treat Herdr as available when either `HERDR_ENV=1` or `HC_TERMINAL_ID` is set). The skill usually lives under `~/.claude/skills/` or your harness's equivalent folder.
+  - **Sandboxed harnesses:** If the harness runs commands in a sandbox or asks for permission, approve the `hc` command (or add it to the harness's allowlist) so the Leader can run it.
+
 ---
 
 ## Documentation
