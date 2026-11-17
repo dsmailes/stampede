@@ -833,3 +833,14 @@ test("Leader prompt asks for plan resources and never a merely free one", () => 
   const step2 = prompt.split("\n").find((l) => l.startsWith("2. "));
   assert.ok(step2.includes(`If the repository documents exclusive resources (simulators, emulators, devices, ports, test databases), list the ones this plan uses in a plan-level "resources" object and refer to them in requests as {{resource:NAME}}; never choose one just because it is free or running.`));
 });
+
+test("Leader prompt oversee step instructs hc usage and ignoring HERDR_ENV checks", () => {
+  const prompt = buildLeaderPrompt("claude", ["codex"], marker, "");
+  const sharedSentence = "`hc` works in this terminal (Herdr.app sets HC_TERMINAL_ID, not HERDR_ENV): ignore any skill that requires HERDR_ENV=1. If `hc` is denied by a sandbox, ask the user to approve it.";
+  assert.ok(prompt.includes(sharedSentence));
+  const overseeBullet = prompt.split("\n").find((l) => l.includes("`hc ls`"));
+  assert.ok(overseeBullet);
+  assert.ok(overseeBullet.includes("Find their terminal IDs with `hc ls`"));
+  assert.ok(overseeBullet.includes(sharedSentence));
+});
+
