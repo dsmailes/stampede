@@ -1,0 +1,200 @@
+#!/bin/sh
+# Run a command while holding a host-wide named resource lease.
+
+usage() {
+  cat <<'EOF'
+Usage: stampede-lease [--root DIR] [--timeout SECONDS] NAME -- COMMAND [ARG...]
+       stampede-lease --status [--root DIR]
+
+Acquire a host-wide lease, run COMMAND, then release it. The default lease
+root is $STAMPEDE_LEASE_ROOT or ~/.herdr/leases.
+EOF
+}
+
+lease_root=${STAMPEDE_LEASE_ROOT:-${HOME:-}/.herdr/leases}
+timeout=1800
+status_mode=0
+
+if [ "${1:-}" = "--status" ]; then
+  status_mode=1
+  shift
+fi
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --root)
+      [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+      lease_root=$2
+      shift 2
+      ;;
+    --timeout)
+      [ "$status_mode" -eq 0 ] || { usage >&2; exit 2; }
+      [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+      timeout=$2
+      shift 2
+      ;;
+    --help|-h)
+      usage
+      exit 0
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+if [ "$status_mode" -eq 1 ]; then
+  [ "$#" -eq 0 ] || { usage >&2; exit 2; }
+  if [ ! -d "$lease_root" ]; then
+    printf 'name\tpid\tstate\tacquired_at\n'
+    exit 0
+  fi
+  printf 'name\tpid\tstate\tacquired_at\n'
+  for lock_dir in "$lease_root"/*.lease; do
+    [ -d "$lock_dir" ] || continue
+    owner_file=$lock_dir/owner
+    lock_name=${lock_dir##*/}
+    lock_name=${lock_name%.lease}
+    if [ ! -f "$owner_file" ]; then
+      printf '%s\tunknown\tmalformed\tunknown\n' "$lock_name"
+      continue
+    fi
+    owner_pid=$(sed -n 's/^pid=//p' "$owner_file" | sed -n '1p')
+    owner_time=$(sed -n 's/^acquired_at=//p' "$owner_file" | sed -n '1p')
+    case "$owner_pid" in
+      ''|*[!0-9]*) owner_state=malformed ;;
+      *) if kill -0 "$owner_pid" 2>/dev/null; then owner_state=alive; else owner_state=dead; fi ;;
+    esac
+    printf '%s\t%s\t%s\t%s\n' "$lock_name" "${owner_pid:-unknown}" "$owner_state" "${owner_time:-unknown}"
+  done
+  exit 0
+fi
+
+[ "$#" -ge 3 ] || { usage >&2; exit 2; }
+resource=$1
+shift
+[ "$1" = "--" ] || { usage >&2; exit 2; }
+shift
+[ "$#" -gt 0 ] || { usage >&2; exit 2; }
+case "$resource" in
+  ''|*[!A-Za-z0-9_.-]*)
+    echo "error: NAME must contain only letters, numbers, dot, underscore, or dash" >&2
+    exit 2
+    ;;
+esac
+case "$timeout" in
+  ''|*[!0-9]*) echo "error: timeout must be a non-negative integer" >&2; exit 2 ;;
+esac
+
+umask 077
+if ! mkdir -p "$lease_root" 2>/dev/null || [ ! -w "$lease_root" ]; then
+  printf 'error: grant write access to %s\n' "$lease_root" >&2
+  exit 1
+fi
+probe_file=$lease_root/.stampede-write-test.$$
+if ! ( : > "$probe_file" ) 2>/dev/null; then
+  printf 'error: grant write access to %s\n' "$lease_root" >&2
+  exit 1
+fi
+rm -f "$probe_file"
+
+lease_dir=$lease_root/$resource.lease
+owner_file=$lease_dir/owner
+started_at=$(date +%s)
+reported_wait=0
+
+valid_owner() {
+  [ -f "$owner_file" ] || return 1
+  owner_resource=$(sed -n 's/^resource=//p' "$owner_file" | sed -n '1p')
+  owner_pid=$(sed -n 's/^pid=//p' "$owner_file" | sed -n '1p')
+  owner_time=$(sed -n 's/^acquired_at=//p' "$owner_file" | sed -n '1p')
+  owner_command=$(sed -n 's/^command=//p' "$owner_file" | sed -n '1p')
+  [ -n "$owner_resource" ] && [ -n "$owner_time" ] && [ -n "$owner_command" ] || return 1
+  case "$owner_pid" in ''|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+show_owner() {
+  if [ -f "$owner_file" ]; then
+    cat "$owner_file" >&2
+  else
+    echo 'owner record is missing' >&2
+  fi
+}
+
+reclaim_dead_owner() {
+  if ! valid_owner; then
+    echo "error: malformed or missing owner record for '$resource'; lock was not reclaimed" >&2
+    show_owner
+    return 1
+  fi
+  kill -0 "$owner_pid" 2>/dev/null && return 1
+  stale_dir=$lease_dir.stale.$$
+  if mv "$lease_dir" "$stale_dir" 2>/dev/null; then
+    rm -rf "$stale_dir"
+    return 0
+  fi
+  return 1
+}
+
+while ! mkdir "$lease_dir" 2>/dev/null; do
+  if [ ! -d "$lease_dir" ]; then
+    printf 'error: grant write access to %s\n' "$lease_root" >&2
+    exit 1
+  fi
+  if valid_owner; then
+    if [ "$reported_wait" -eq 0 ]; then
+      printf "waiting for '%s': holder pid %s, command %s\n" "$resource" "$owner_pid" "$owner_command" >&2
+      reported_wait=1
+    fi
+    if ! kill -0 "$owner_pid" 2>/dev/null; then
+      if reclaim_dead_owner; then reported_wait=0; continue; fi
+    fi
+  else
+    if [ "$reported_wait" -eq 0 ]; then
+      printf "waiting for '%s': malformed or missing owner record\n" "$resource" >&2
+      reported_wait=1
+    fi
+  fi
+  now=$(date +%s)
+  elapsed=$((now - started_at))
+  if [ "$elapsed" -ge "$timeout" ]; then
+    printf "error: timed out waiting for '%s' after %ss\n" "$resource" "$elapsed" >&2
+    show_owner
+    exit 1
+  fi
+  sleep 1
+done
+
+cleanup() {
+  rm -f "$owner_file"
+  rmdir "$lease_dir" 2>/dev/null || true
+}
+child_pid=
+signal_child() {
+  signal_status=$1
+  if [ -n "$child_pid" ]; then
+    kill -"$2" "$child_pid" 2>/dev/null || true
+    wait "$child_pid" 2>/dev/null || true
+    child_pid=
+  fi
+  exit "$signal_status"
+}
+trap cleanup 0
+trap 'signal_child 130 INT' INT
+trap 'signal_child 143 TERM' TERM
+trap 'signal_child 129 HUP' HUP
+
+{
+  printf 'resource=%s\n' "$resource"
+  printf 'pid=%s\n' "$$"
+  printf 'acquired_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  printf 'command=%s\n' "$*"
+} > "$owner_file"
+
+"$@" &
+child_pid=$!
+wait "$child_pid"
+command_status=$?
+child_pid=
+exit "$command_status"
