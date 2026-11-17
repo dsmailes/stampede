@@ -913,5 +913,158 @@ test("console: buildLeaderPrompt tells the Leader hc works without HERDR_ENV", (
   );
 });
 
+test("console: validateLeaderPlan adds worker prompt line when valid ticket is present", () => {
+  const plan = {
+    approvedByUser: true,
+    tasks: [
+      {
+        id: "t1",
+        request: "Implement feature A",
+        write_scope: ["src/**"],
+        ticket: "fizzy:187",
+      },
+      {
+        id: "t2",
+        request: "Implement feature B",
+        write_scope: ["src/**"],
+        ticket: "  https://tracker.example.com/issue/42  ",
+      },
+    ],
+  };
+  const res = validateLeaderPlan(plan, "claude");
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.equal(
+      res.plan.tasks[0]?.request,
+      "Implement feature A\n\n- Ticket: fizzy:187. Mention it in your commit message; update the tracker only if the task instructions say so.",
+    );
+    assert.equal(
+      res.plan.tasks[1]?.request,
+      "Implement feature B\n\n- Ticket: https://tracker.example.com/issue/42. Mention it in your commit message; update the tracker only if the task instructions say so.",
+    );
+  }
+});
+
+test("console: validateLeaderPlan adds nothing when ticket is absent, null, or empty", () => {
+  const base = {
+    approvedByUser: true,
+    tasks: [
+      { request: "Task 1", write_scope: ["src/**"] },
+      { request: "Task 2", write_scope: ["src/**"], ticket: null },
+      { request: "Task 3", write_scope: ["src/**"], ticket: "" },
+      { request: "Task 4", write_scope: ["src/**"], ticket: "   " },
+    ],
+  };
+  const res = validateLeaderPlan(base, "claude");
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.equal(res.plan.tasks[0]?.request, "Task 1");
+    assert.equal(res.plan.tasks[1]?.request, "Task 2");
+    assert.equal(res.plan.tasks[2]?.request, "Task 3");
+    assert.equal(res.plan.tasks[3]?.request, "Task 4");
+  }
+});
+
+test("console: validateLeaderPlan rejects multi-line or >200 char ticket naming the task", () => {
+  const base = {
+    approvedByUser: true,
+    tasks: [{ request: "Work", write_scope: ["src/**"] }],
+  };
+
+  // Multi-line tickets
+  const multiLine = validateLeaderPlan(
+    { ...base, tasks: [{ request: "Work", write_scope: ["src/**"], ticket: "fizzy:1\nfizzy:2" }] },
+    "claude",
+  );
+  assert.equal(multiLine.ok, false);
+  if (!multiLine.ok) {
+    assert.match(multiLine.error, /tasks\[0\]/);
+  }
+
+  const crlf = validateLeaderPlan(
+    { ...base, tasks: [{ request: "Work", write_scope: ["src/**"], ticket: "fizzy:1\r\nfizzy:2" }] },
+    "claude",
+  );
+  assert.equal(crlf.ok, false);
+  if (!crlf.ok) {
+    assert.match(crlf.error, /tasks\[0\]/);
+  }
+
+  // >200 chars after trimming
+  const tooLong = validateLeaderPlan(
+    { ...base, tasks: [{ request: "Work", write_scope: ["src/**"], ticket: "a".repeat(201) }] },
+    "claude",
+  );
+  assert.equal(tooLong.ok, false);
+  if (!tooLong.ok) {
+    assert.match(tooLong.error, /tasks\[0\]/);
+  }
+
+  // Exactly 200 chars is valid
+  const exact200 = validateLeaderPlan(
+    { ...base, tasks: [{ request: "Work", write_scope: ["src/**"], ticket: "a".repeat(200) }] },
+    "claude",
+  );
+  assert.equal(exact200.ok, true);
+  if (exact200.ok) {
+    assert.ok(exact200.plan.tasks[0]?.request.includes(`- Ticket: ${"a".repeat(200)}.`));
+  }
+
+  // 200 chars with surrounding whitespace is trimmed and valid
+  const trimmed200 = validateLeaderPlan(
+    { ...base, tasks: [{ request: "Work", write_scope: ["src/**"], ticket: `  ${"b".repeat(200)}  ` }] },
+    "claude",
+  );
+  assert.equal(trimmed200.ok, true);
+  if (trimmed200.ok) {
+    assert.ok(trimmed200.plan.tasks[0]?.request.includes(`- Ticket: ${"b".repeat(200)}.`));
+  }
+
+  // Multi-task error naming the second task
+  const secondTaskBad = validateLeaderPlan(
+    {
+      approvedByUser: true,
+      tasks: [
+        { request: "Task 1", write_scope: ["src/**"], ticket: "fizzy:1" },
+        { request: "Task 2", write_scope: ["src/**"], ticket: "line1\nline2" },
+      ],
+    },
+    "claude",
+  );
+  assert.equal(secondTaskBad.ok, false);
+  if (!secondTaskBad.ok) {
+    assert.match(secondTaskBad.error, /tasks\[1\]/);
+  }
+
+  // Non-string ticket
+  const nonString = validateLeaderPlan(
+    { ...base, tasks: [{ request: "Work", write_scope: ["src/**"], ticket: 12345 }] },
+    "claude",
+  );
+  assert.equal(nonString.ok, false);
+  if (!nonString.ok) {
+    assert.match(nonString.error, /tasks\[0\]/);
+  }
+});
+
+test("console: buildLeaderPrompt contains ticket guidance in step 3 and updated step 6", () => {
+  const prompt = buildLeaderPrompt({ leader: "claude", workers: ["codex"], marker: "MARKER:" });
+  assert.ok(
+    prompt.includes(
+      'Tasks may set "ticket" (a card or issue reference, e.g. "fizzy:187" or a URL); if the repository documents an issue tracker, give each task its ticket and update the tracker when a round is dispatched and when it is merged.',
+    ),
+    "Prompt step 3 should contain shared ticket sentence",
+  );
+  assert.ok(
+    prompt.includes("verify its git commits or diffs"),
+    "Prompt step 6 should verify its git commits or diffs",
+  );
+  assert.ok(
+    !prompt.includes("verify its tickets, git commits, or diffs"),
+    "Prompt step 6 should no longer mention verify its tickets",
+  );
+});
+
+
 
 
