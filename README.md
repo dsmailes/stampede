@@ -90,6 +90,18 @@ Stampede tracks one run per Herdr space, so you can run separate stampedes in se
 
 ---
 
+## Resources & Locks
+
+Two runs in different spaces must not share a simulator, emulator, port or test database. A plan can name the ones it uses in a top-level `resources` object and refer to them in task text as `{{resource:NAME}}`:
+
+```json
+"resources": { "simulator": "14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E", "port": "3001" }
+```
+
+Stampede substitutes the values during validation, lists them in every worker prompt, and tells workers to run each command that uses one under a host-wide lock with the bundled `stampede-lease` script (`sh ~/.config/herdr-app/mods/stampede/bin/stampede-lease --root <root> simulator-<UDID> -- <command>`). Locks live in `$STAMPEDE_LEASE_ROOT`, else the setup's `leaseRoot`, else `~/.herdr/leases`. If another live run in a different space uses the same resource, the dashboard shows a yellow notice; it warns only. Stampede never picks, boots or stops a resource: the repository defines what its resources are and how to start and stop them. See [`docs/resources.md`](docs/resources.md).
+
+---
+
 ## Plan Handoff by File
 
 Large plans are hard to pass inline: terminal wrapping and the agent's Markdown rendering can break the JSON (for example, by stripping backslashes). The Leader is asked to write the approved plan to a file and emit a short marker that points to it:
@@ -377,6 +389,7 @@ Harness names are case-insensitive, and `antigravity` is accepted as an alias fo
 
 - [`herdr-app/RECIPE.md`](herdr-app/RECIPE.md) — Herdr.app mod specification (`herdr.dev/mods` format).
 - [`docs/model-selection-and-failover.md`](docs/model-selection-and-failover.md) — Comprehensive guide to model selection, reasoning effort flags, limit detection, and worktree failover.
+- [`docs/resources.md`](docs/resources.md) — Resources and host-wide locks: the plan `resources` field, `{{resource:NAME}}` placeholders, `stampede-lease`, lock folder and the cross-run notice.
 - [`docs/herdr-api-mapping.md`](docs/herdr-api-mapping.md) — Verified Herdr CLI schemas, error codes, and operational behavior.
 - [`docs/provider-compatibility.md`](docs/provider-compatibility.md) — Herdr harness compatibility matrix (including harness aliases such as `antigravity` → `agy`), rate-limit handling, and folder-trust behavior.
 - [`skills/swarm-leader/SKILL.md`](skills/swarm-leader/SKILL.md) — Leader harness skill for conversational planning and orchestration.
