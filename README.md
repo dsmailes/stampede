@@ -389,7 +389,7 @@ Harness names are case-insensitive, and `antigravity` is accepted as an alias fo
 - **Fix:**
   - **Current runs:** Stampede's Leader prompts now tell the Leader that `hc` works in Herdr.app terminals and to ignore `HERDR_ENV` checks, so no action is needed.
   - **Older runs:** Tell the Leader directly that `hc` works in this Herdr.app terminal and that it should ignore the `HERDR_ENV` check.
-  - **Optional:** Edit the skill's check so that it also accepts `HC_TERMINAL_ID` (for example, treat Herdr as available when either `HERDR_ENV=1` or `HC_TERMINAL_ID` is set). The skill usually lives under `~/.claude/skills/` or your harness's equivalent folder.
+  - **Optional:** Edit the skill's check so that it also accepts `HC_TERMINAL_ID` (for example, treat Herdr as available when either `HERDR_ENV=1` or `HC_TERMINAL_ID` is set). The skill usually lives under `~/.agents/skills/` or `~/.claude/skills/` (or your harness's equivalent folder).
   - **Sandboxed harnesses:** If the harness runs commands in a sandbox or asks for permission, approve the `hc` command (or add it to the harness's allowlist) so the Leader can run it.
 
 ---
