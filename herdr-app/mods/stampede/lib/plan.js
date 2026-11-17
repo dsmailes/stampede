@@ -480,20 +480,20 @@ export function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
     `You are the Stampede Leader (${leaderKey}) coordinating a parallel multi-harness coding stampede in Herdr.`,
     `Available parallel worker harnesses: ${wList}.`, ``, `Follow these steps:`,
     `1. Inspect the repository in read-only mode (do not edit files in this Leader tab).`,
-    `2. Propose a parallel task breakdown where independent tasks have disjoint write_scope globs and assign each task a preferred_harness from [${wList}]. Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment. Tasks can optionally specify "model" (e.g. ${modelExamples}), "effort" (codex only: low|medium|high), and "fallback" (ordered alternative harnesses).`,
+    `2. Propose a parallel task breakdown where independent tasks have disjoint write_scope globs and assign each task a preferred_harness from [${wList}]. Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment. Tasks can optionally specify "model" (e.g. ${modelExamples}), "effort" (codex only: low|medium|high), and "fallback" (ordered alternative harnesses). If the repository documents exclusive resources (simulators, emulators, devices, ports, test databases), list the ones this plan uses in a plan-level "resources" object and refer to them in requests as {{resource:NAME}}; never choose one just because it is free or running.`,
     `3. Ask the user to confirm or adjust the plan. Do NOT emit the handoff marker until the user explicitly approves.`,
     `4. Once approved, write plan JSON to .stampede/plan-<planId>.json. Print the marker with that short repo-relative path on one line as the last line of your reply, then stop: ${marker} @.stampede/plan-<planId>.json. Keep file in repo or ~/.herdr. Inline markers fit ~40 lines and have no backslashes (Markdown strips them).`,
     `An optional "isolation" plan field may be "tabs" or "worktrees". Worktrees branch from the checked-out branch (or plan "base"), so workers cannot see uncommitted work in the main checkout. Plans may set "repo" (absolute path of the git repository the workers should work in); it is required when your folder is not a git repository.`,
     `Format example only: never use planId "${EXAMPLE_PLAN_ID}" or task id "example-task" (Stampede ignores planId ${EXAMPLE_PLAN_ID}):`,
     `${marker} {"planId":"${EXAMPLE_PLAN_ID}","title":"Short summary","approvedByUser":true,"tasks":[{"id":"example-task","title":"Example task","request":"Detailed instructions for the worker","write_scope":["src/foo/**"],"preferred_harness":"${exampleHarness}"}]}`,
     ``, `5. Oversee dispatched workers via \`hc\` without waiting for the user to prompt you:`,
-    `   - Stampede will automatically launch worker terminals named "<task-id> (<harness>)".`,
-    `   - Run \`hc ls\` to identify their terminal IDs, then start a background watcher for each with \`hc wait <t>\`.`,
-    `   - When a worker stops working, inspect its progress with \`hc read --lines 60 <t>\`.`,
-    `   - If a worker is blocked or asking for user input/approval, report it to the user immediately.`,
-    `   - If a worker has a dependency on another worker's deliverable, clearly explain that it is paused waiting on that handoff.`,
-    `   - If a worker finished, verify its tickets, git commits, or diffs, and report the completion evidence.`,
-    ``, `6. You can coordinate multiple rounds of tasks in this same Leader session. Propose the next batch, get user confirmation, and emit another handoff marker.`
+    `   - Stampede launches worker terminals named "<task-id> (<harness>)".`,
+    `   - Find their terminal IDs with \`hc ls\` and watch each in the background with \`hc wait <t>\`.`,
+    `   - When a worker stops, read its progress with \`hc read --lines 60 <t>\`.`,
+    `   - If a worker is blocked or asks for input/approval, tell the user at once.`,
+    `   - If a worker depends on another worker's deliverable, say it is paused waiting on that handoff.`,
+    `   - When a worker finishes, verify its commits or diffs and report the evidence.`,
+    ``, `6. You can run more rounds in this session: propose the next batch, get confirmation, and emit another marker.`
   ];
   if (userGoal && userGoal.trim()) lines.push(``, `User's initial goal: ${userGoal.trim()}`);
   return lines.join("\n");
@@ -514,10 +514,104 @@ export function harnessBalanceNote({ tasks, workers } = {}) {
   return `${harness} has ${count} of ${tasks.length} tasks${unassigned.length ? `; ${unassigned.join(", ")} ${unassigned.length === 1 ? "has" : "have"} none` : ""}`;
 }
 
-export function buildWorkerPrompt(task, baseBranch, sameCheckout) {
+export const RESOURCE_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]{0,39}$/;
+export const MAX_RESOURCE_VALUE_LENGTH = 200;
+const RESOURCE_PLACEHOLDER_RE = /\{\{resource:([^{}]*)\}\}/g;
+
+/**
+ * The plan-level "resources" field: { ok: true, resources } (undefined when absent or empty) or
+ * { ok: false, error }. An object of name -> string value; see RESOURCE_NAME_RE and the value rules.
+ */
+export function normalizePlanResources(value) {
+  if (value === undefined || value === null) return { ok: true, resources: undefined };
+  if (typeof value !== "object" || Array.isArray(value)) return { ok: false, error: `resources must be an object mapping a name to a string value.` };
+  const resources = {};
+  for (const [name, v] of Object.entries(value)) {
+    if (!RESOURCE_NAME_RE.test(name)) return { ok: false, error: `resources name "${name}" must match /^[A-Za-z][A-Za-z0-9_-]{0,39}$/.` };
+    if (typeof v !== "string" || v.length < 1 || v.length > MAX_RESOURCE_VALUE_LENGTH) {
+      return { ok: false, error: `resources.${name} must be a string of 1-${MAX_RESOURCE_VALUE_LENGTH} characters.` };
+    }
+    if (/[\r\n\\]/.test(v)) return { ok: false, error: `resources.${name} must not contain a newline or backslash.` };
+    resources[name] = v;
+  }
+  return { ok: true, resources: Object.keys(resources).length ? resources : undefined };
+}
+
+/** The host-wide lock name of a resource: "<name>-<value>", unsafe characters replaced by "_", at most 100 chars. */
+export function resourceLockName(name, value) {
+  return `${name}-${value}`.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 100);
+}
+
+/** Replaces each {{resource:NAME}} in text with its value; throws on an unknown NAME, listing the known ones. */
+export function substituteResources(text, resources) {
+  if (typeof text !== "string") return text;
+  const known = resources && typeof resources === "object" ? resources : {};
+  return text.replace(RESOURCE_PLACEHOLDER_RE, (_m, name) => {
+    if (Object.hasOwn(known, name)) return known[name];
+    const names = Object.keys(known);
+    throw new Error(`unknown resource "${name}" in {{resource:${name}}}; known: ${names.length ? names.join(", ") : "none (add a plan-level \"resources\" object)"}.`);
+  });
+}
+
+/** "name=value, …" for prompts and the dashboard; "" when there are none. */
+export function formatResources(resources) {
+  return resources && typeof resources === "object"
+    ? Object.entries(resources).map(([n, v]) => `${n}=${v}`).join(", ")
+    : "";
+}
+
+/** The lock folder: $STAMPEDE_LEASE_ROOT, else the setup leaseRoot, else ~/.herdr/leases. */
+export function resolveLeaseRoot({ envRoot, setupRoot, userHome } = {}) {
+  for (const r of [envRoot, setupRoot]) if (typeof r === "string" && r.trim()) return r.trim().replace(/(.)\/+$/, "$1");
+  return `${String(userHome ?? "~").replace(/\/+$/, "")}/.herdr/leases`;
+}
+
+/** Where the installer mirrors the mod's lease script on a machine. */
+export function leaseScriptPath(userHome) {
+  return `${String(userHome ?? "~").replace(/\/+$/, "")}/.config/herdr-app/mods/stampede/bin/stampede-lease`;
+}
+
+function shellWord(s) { return /^[A-Za-z0-9_./~:@%+=,-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`; }
+
+/** The worker prompt lines naming the run's resources and the lock command; [] without resources. */
+export function resourcePromptLines(lease) {
+  const entries = Object.entries(lease?.resources ?? {});
+  if (!entries.length) return [];
+  const script = shellWord(lease.script), root = shellWord(lease.root);
+  const locks = entries.map(([n, v]) => [n, resourceLockName(n, v)]);
+  const lockArg = locks.length === 1 ? locks[0][1] : "<lockName>";
+  const which = locks.length === 1 ? "" : ` (lockName: ${locks.map(([n, l]) => `${l} for ${n}`).join(", ")})`;
+  return [
+    `- Resources for this run (use only these; never another run's or project's): ${formatResources(lease.resources)}`,
+    `- Run every command that uses one under its host-wide lock: sh ${script} --root ${root} ${lockArg} -- <command>${which}. Sandboxed harnesses need write access to ${lease.root}.`,
+  ];
+}
+
+/**
+ * Live runs in other spaces that hold the same lock name as one of this run's resources (warn only):
+ * [{ name, value, otherRunId, otherSpaceId }].
+ */
+export function resourceConflicts({ run, runs } = {}) {
+  const mine = Object.entries(run?.resources ?? {});
+  if (!mine.length || !Array.isArray(runs)) return [];
+  const out = [];
+  for (const other of runs) {
+    if (!other || other.id === run.id || (other.phase !== "planning" && other.phase !== "running")) continue;
+    if (run.spaceId != null && other.spaceId === run.spaceId) continue;
+    const theirs = new Set(Object.entries(other.resources ?? {}).map(([n, v]) => resourceLockName(n, v)));
+    for (const [name, value] of mine) {
+      if (theirs.has(resourceLockName(name, value))) out.push({ name, value, otherRunId: other.id, otherSpaceId: other.spaceId ?? null });
+    }
+  }
+  return out;
+}
+
+/** `lease` ({ resources, script, root }) adds the run's resources and the lock command to the rules. */
+export function buildWorkerPrompt(task, baseBranch, sameCheckout, lease = null) {
   const scope = (task.write_scope ?? ["**"]).join(", ");
-  if (sameCheckout) return [`You are a Stampede Worker executing task "${task.id}" (${task.title || task.id}).`, `Rules:`, `- Edit ONLY files matching your write_scope: ${scope}`, `- Do not touch files owned by other parallel workers.`, `- Do not commit, push, or switch branches: other workers share this checkout, so the owner commits at the end.`, ``, `Task instructions:`, task.request].join("\n");
-  return [`You are a Stampede Worker executing task "${task.id}" (${task.title || task.id}) in an isolated Git worktree on branch stampede/${task.id} (base: ${baseBranch}).`, `Rules:`, `- Edit ONLY files matching your write_scope: ${scope}`, `- Do not switch branches, push, or touch other worktrees.`, `- When finished, run git add and git commit on this branch with a clear commit message, then summarize your changes.`, ``, `Task instructions:`, task.request].join("\n");
+  const extra = resourcePromptLines(lease);
+  if (sameCheckout) return [`You are a Stampede Worker executing task "${task.id}" (${task.title || task.id}).`, `Rules:`, `- Edit ONLY files matching your write_scope: ${scope}`, `- Do not touch files owned by other parallel workers.`, `- Do not commit, push, or switch branches: other workers share this checkout, so the owner commits at the end.`, ...extra, ``, `Task instructions:`, task.request].join("\n");
+  return [`You are a Stampede Worker executing task "${task.id}" (${task.title || task.id}) in an isolated Git worktree on branch stampede/${task.id} (base: ${baseBranch}).`, `Rules:`, `- Edit ONLY files matching your write_scope: ${scope}`, `- Do not switch branches, push, or touch other worktrees.`, `- When finished, run git add and git commit on this branch with a clear commit message, then summarize your changes.`, ...extra, ``, `Task instructions:`, task.request].join("\n");
 }
 
 export function normalizeTask(raw, defaultHarness = "claude", index = 0) {
@@ -685,9 +779,21 @@ export function validatePlan(payload, defaultHarness = "claude") {
   const placementCheck = normalizeWorkerPlacement(payload.workerPlacement);
   if (!placementCheck.ok) return { ok: false, error: placementCheck.error };
 
+  const resourceCheck = normalizePlanResources(payload.resources);
+  if (!resourceCheck.ok) return { ok: false, error: resourceCheck.error };
+  for (let i = 0; i < tasks.length; i++) {
+    try {
+      for (const key of ["title", "request"]) {
+        if (typeof tasks[i][key] === "string") tasks[i][key] = substituteResources(tasks[i][key], resourceCheck.resources);
+      }
+    } catch (err) {
+      return { ok: false, error: `tasks[${i}]: ${err.message}` };
+    }
+  }
+
   const title = typeof payload.title === "string" && payload.title.trim() ? payload.title.trim() : "Stampede Plan";
-  const { repo: _repo, base: _base, ...rest } = payload;
-  return { ok: true, plan: { ...rest, title, tasks, ...(repoCheck.repo ? { repo: repoCheck.repo } : {}), ...(baseCheck.base ? { base: baseCheck.base } : {}) } };
+  const { repo: _repo, base: _base, resources: _resources, ...rest } = payload;
+  return { ok: true, plan: { ...rest, title, tasks, ...(repoCheck.repo ? { repo: repoCheck.repo } : {}), ...(baseCheck.base ? { base: baseCheck.base } : {}), ...(resourceCheck.resources ? { resources: resourceCheck.resources } : {}) } };
 }
 
 export const validateLeaderPlan = validatePlan;
