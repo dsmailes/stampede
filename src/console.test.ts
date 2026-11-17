@@ -15,6 +15,10 @@ import {
   runCoordinatedStampede,
   installHerdrAppMod,
   buildLeaderPrompt,
+  resourceLockName,
+  substituteResources,
+  defaultLeaseScriptPath,
+  defaultLeaseRoot,
 } from "./console.js";
 import { Store } from "./storage/store.js";
 import { createGitAdapter } from "./adapters/git.js";
@@ -664,5 +668,240 @@ test("console: extractor handles wrapped escaped quotes in a request", { todo: "
   const obj = extracted as { tasks: { request: string }[] };
   assert.equal(obj.tasks[0]?.request, 'Implement the "safe" parser and keep it robust across wrapped lines');
 });
+
+test("console: resourceLockName sanitizes non-alphanumeric chars and cuts to 100 chars", () => {
+  assert.equal(
+    resourceLockName("simulator", "14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E"),
+    "simulator-14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E",
+  );
+  assert.equal(resourceLockName("port", "3001"), "port-3001");
+  assert.equal(resourceLockName("device/name", "foo:bar@123"), "device_name-foo_bar_123");
+  const longVal = "a".repeat(120);
+  const lock = resourceLockName("res", longVal);
+  assert.equal(lock.length, 100);
+  assert.equal(lock, `res-${"a".repeat(96)}`);
+});
+
+test("console: substituteResources replaces placeholders and throws on unknown resource listing known names", () => {
+  const resources = {
+    simulator: "14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E",
+    port: "3001",
+  };
+  const text = "Run tests on {{resource:simulator}} with port {{resource:port}}";
+  assert.equal(
+    substituteResources(text, resources),
+    "Run tests on 14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E with port 3001",
+  );
+
+  assert.throws(
+    () => substituteResources("Run on {{resource:unknown_dev}}", resources),
+    /Unknown resource "unknown_dev" in placeholder\. Known resources: simulator, port\./,
+  );
+
+  assert.throws(
+    () => substituteResources("Run on {{resource:dev}}", {}),
+    /Unknown resource "dev" in placeholder\. Known resources: none\./,
+  );
+});
+
+test("console: validateLeaderPlan handles valid resources and placeholder substitution", () => {
+  const plan = {
+    title: "Test Plan with {{resource:simulator}}",
+    approvedByUser: true,
+    resources: {
+      simulator: "14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E",
+      port: "3001",
+    },
+    tasks: [
+      {
+        id: "t1",
+        title: "Simulator Task ({{resource:simulator}})",
+        request: "Boot {{resource:simulator}} and listen on port {{resource:port}}",
+        write_scope: ["src/**"],
+      },
+    ],
+  };
+
+  const res = validateLeaderPlan(plan, "claude");
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.deepEqual(res.plan.resources, {
+      simulator: "14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E",
+      port: "3001",
+    });
+    assert.equal(res.plan.title, "Test Plan with 14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E");
+    const task = res.plan.tasks[0]!;
+    assert.equal(task.title, "Simulator Task (14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E)");
+    assert.ok(task.request.includes("Boot 14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E and listen on port 3001"));
+    assert.ok(
+      task.request.includes(
+        "Resources for this run (use only these; never another run's or project's): simulator=14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E, port=3001",
+      ),
+    );
+    assert.ok(
+      task.request.includes(
+        "Run every command that uses one under its host-wide lock: sh",
+      ),
+    );
+  }
+});
+
+test("console: validateLeaderPlan errors on unknown resource placeholder", () => {
+  const plan = {
+    title: "Unknown Resource Plan",
+    approvedByUser: true,
+    resources: {
+      simulator: "14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E",
+    },
+    tasks: [
+      {
+        id: "t1",
+        request: "Boot {{resource:unknown_device}}",
+        write_scope: ["src/**"],
+      },
+    ],
+  };
+
+  const res = validateLeaderPlan(plan, "claude");
+  assert.equal(res.ok, false);
+  if (!res.ok) {
+    assert.match(res.error, /Unknown resource "unknown_device" in placeholder\. Known resources: simulator\./);
+  }
+});
+
+test("console: validateLeaderPlan without resources leaves output unchanged", () => {
+  const plan = {
+    title: "No Resources Plan",
+    approvedByUser: true,
+    tasks: [
+      {
+        id: "t1",
+        title: "Clean task",
+        request: "Simple request without resources",
+        write_scope: ["src/**"],
+      },
+    ],
+  };
+
+  const res = validateLeaderPlan(plan, "claude");
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.equal(res.plan.resources, undefined);
+    assert.equal(res.plan.tasks[0]?.request, "Simple request without resources");
+  }
+});
+
+test("console: validateLeaderPlan lock line uses simulator-<UDID> and lease script path", () => {
+  const udid = "14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E";
+  const plan = {
+    title: "Simulator Test",
+    approvedByUser: true,
+    resources: {
+      simulator: udid,
+    },
+    tasks: [
+      {
+        id: "t-sim",
+        request: "Run simulator tests",
+        write_scope: ["test/**"],
+      },
+    ],
+  };
+
+  const oldEnv = process.env.STAMPEDE_LEASE_ROOT;
+  try {
+    delete process.env.STAMPEDE_LEASE_ROOT;
+    const res = validateLeaderPlan(plan, "claude");
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      const req = res.plan.tasks[0]?.request ?? "";
+      assert.ok(req.includes(`Resources for this run (use only these; never another run's or project's): simulator=${udid}`));
+      assert.ok(req.includes(`simulator-${udid}`));
+      assert.ok(req.includes(`--root ~/.herdr/leases simulator-${udid} -- <command>`));
+      assert.ok(req.includes("Sandboxed harnesses need write access to ~/.herdr/leases."));
+      assert.ok(req.includes(defaultLeaseScriptPath()));
+    }
+
+    // Custom STAMPEDE_LEASE_ROOT
+    process.env.STAMPEDE_LEASE_ROOT = "/custom/lease/root";
+    const resCustom = validateLeaderPlan(plan, "claude");
+    assert.equal(resCustom.ok, true);
+    if (resCustom.ok) {
+      const req = resCustom.plan.tasks[0]?.request ?? "";
+      assert.ok(req.includes(`--root /custom/lease/root simulator-${udid} -- <command>`));
+      assert.ok(req.includes("Sandboxed harnesses need write access to /custom/lease/root."));
+    }
+  } finally {
+    if (oldEnv !== undefined) {
+      process.env.STAMPEDE_LEASE_ROOT = oldEnv;
+    } else {
+      delete process.env.STAMPEDE_LEASE_ROOT;
+    }
+  }
+});
+
+test("console: validateLeaderPlan rejects invalid resource names and values", () => {
+  const base = {
+    approvedByUser: true,
+    tasks: [{ id: "t1", request: "work", write_scope: ["src/**"] }],
+  };
+
+  // Bad name (starts with digit)
+  assert.equal(
+    validateLeaderPlan({ ...base, resources: { "1bad": "val" } }, "claude").ok,
+    false,
+  );
+  // Bad name (invalid character)
+  assert.equal(
+    validateLeaderPlan({ ...base, resources: { "bad@name": "val" } }, "claude").ok,
+    false,
+  );
+  // Bad name (too long > 40)
+  assert.equal(
+    validateLeaderPlan({ ...base, resources: { ["a".repeat(41)]: "val" } }, "claude").ok,
+    false,
+  );
+  // Bad value (empty string)
+  assert.equal(
+    validateLeaderPlan({ ...base, resources: { sim: "" } }, "claude").ok,
+    false,
+  );
+  // Bad value (too long > 200)
+  assert.equal(
+    validateLeaderPlan({ ...base, resources: { sim: "x".repeat(201) } }, "claude").ok,
+    false,
+  );
+  // Bad value (contains newline)
+  assert.equal(
+    validateLeaderPlan({ ...base, resources: { sim: "val\nwith newline" } }, "claude").ok,
+    false,
+  );
+  // Bad value (contains backslash)
+  assert.equal(
+    validateLeaderPlan({ ...base, resources: { sim: "val\\with backslash" } }, "claude").ok,
+    false,
+  );
+  // Bad resources type (array)
+  assert.equal(
+    validateLeaderPlan({ ...base, resources: ["not", "an", "object"] }, "claude").ok,
+    false,
+  );
+  // Bad resources type (string)
+  assert.equal(
+    validateLeaderPlan({ ...base, resources: "string" }, "claude").ok,
+    false,
+  );
+});
+
+test("console: buildLeaderPrompt contains exclusive resources sentence in step 2", () => {
+  const prompt = buildLeaderPrompt({ leader: "claude", workers: ["codex"], marker: "MARKER:" });
+  assert.ok(
+    prompt.includes(
+      'If the repository documents exclusive resources (simulators, emulators, devices, ports, test databases), list the ones this plan uses in a plan-level "resources" object and refer to them in requests as {{resource:NAME}}; never choose one just because it is free or running.',
+    ),
+    "Prompt step 2 should contain exclusive resources sentence",
+  );
+});
+
 
 

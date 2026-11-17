@@ -277,11 +277,67 @@ export function extractPlanMarker(text: string, prefix: string): unknown | null 
 export interface ValidatedLeaderPlan {
   title: string;
   tasks: PlanInput[];
+  resources?: Record<string, string>;
 }
 
 export type LeaderPlanCheck =
   | { ok: true; plan: ValidatedLeaderPlan }
   | { ok: false; error: string };
+
+export function resourceLockName(name: string, value: string): string {
+  const raw = `${name}-${value}`;
+  return raw.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 100);
+}
+
+export function substituteResources(text: string, resources: Record<string, string> = {}): string {
+  return text.replace(/\{\{resource:([^}]+)\}\}/g, (_match, name) => {
+    const key = name.trim();
+    if (Object.prototype.hasOwnProperty.call(resources, key)) {
+      return resources[key]!;
+    }
+    const known = Object.keys(resources);
+    const knownList = known.length > 0 ? known.join(", ") : "none";
+    throw new Error(`Unknown resource "${key}" in placeholder. Known resources: ${knownList}.`);
+  });
+}
+
+export function defaultLeaseScriptPath(): string {
+  return fileURLToPath(new URL("../herdr-app/mods/stampede/bin/stampede-lease", import.meta.url));
+}
+
+export function defaultLeaseRoot(): string {
+  return process.env.STAMPEDE_LEASE_ROOT || "~/.herdr/leases";
+}
+
+function determineLockName(
+  requestRaw: string,
+  titleRaw: string | undefined,
+  resources: Record<string, string>,
+): string {
+  const matches = new Set<string>();
+  const re = /\{\{resource:([^}]+)\}\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(requestRaw)) !== null) {
+    const k = m[1]!.trim();
+    if (Object.prototype.hasOwnProperty.call(resources, k)) matches.add(k);
+  }
+  if (titleRaw) {
+    while ((m = re.exec(titleRaw)) !== null) {
+      const k = m[1]!.trim();
+      if (Object.prototype.hasOwnProperty.call(resources, k)) matches.add(k);
+    }
+  }
+
+  if (matches.size === 1) {
+    const name = [...matches][0]!;
+    return resourceLockName(name, resources[name]!);
+  }
+  const entries = Object.entries(resources);
+  if (entries.length === 1) {
+    return resourceLockName(entries[0]![0], entries[0]![1]);
+  }
+  return "<lockName>";
+}
 
 export function validateLeaderPlan(payload: unknown, defaultHarness: string): LeaderPlanCheck {
   if (!payload || typeof payload !== "object") {
@@ -293,6 +349,35 @@ export function validateLeaderPlan(payload: unknown, defaultHarness: string): Le
   }
   if (!Array.isArray(obj.tasks) || obj.tasks.length === 0) {
     return { ok: false, error: "tasks must be a non-empty array of task objects." };
+  }
+
+  let validatedResources: Record<string, string> | undefined;
+  if (obj.resources !== undefined) {
+    if (!obj.resources || typeof obj.resources !== "object" || Array.isArray(obj.resources)) {
+      return { ok: false, error: "resources must be an object mapping names to string values." };
+    }
+    const resObj = obj.resources as Record<string, unknown>;
+    const nameRegex = /^[A-Za-z][A-Za-z0-9_-]{0,39}$/;
+    const resMap: Record<string, string> = {};
+    for (const [name, val] of Object.entries(resObj)) {
+      if (!nameRegex.test(name)) {
+        return { ok: false, error: `Invalid resource name "${name}". Must match /^[A-Za-z][A-Za-z0-9_-]{0,39}$/.` };
+      }
+      if (typeof val !== "string") {
+        return { ok: false, error: `Resource "${name}" value must be a string.` };
+      }
+      if (val.length < 1 || val.length > 200) {
+        return { ok: false, error: `Resource "${name}" value must be between 1 and 200 characters.` };
+      }
+      if (val.includes("\n") || val.includes("\r")) {
+        return { ok: false, error: `Resource "${name}" value must not contain newlines.` };
+      }
+      if (val.includes("\\")) {
+        return { ok: false, error: `Resource "${name}" value must not contain backslashes.` };
+      }
+      resMap[name] = val;
+    }
+    validatedResources = resMap;
   }
 
   const seenIds = new Set<string>();
@@ -313,7 +398,7 @@ export function validateLeaderPlan(payload: unknown, defaultHarness: string): Le
       }
       seenIds.add(id);
     }
-    const request =
+    let request =
       (typeof t.request === "string" && t.request.trim()) ||
       (typeof t.user_request === "string" && t.user_request.trim()) ||
       (typeof t.description === "string" && t.description.trim()) ||
@@ -341,7 +426,31 @@ export function validateLeaderPlan(payload: unknown, defaultHarness: string): Le
       (typeof t.harness === "string" && t.harness.trim()) ||
       "";
     const harness = rawHarness ? normalizeHarnessKind(rawHarness) : defaultHarness;
-    const title = typeof t.title === "string" && t.title.trim() ? t.title.trim() : undefined;
+    const rawTitle = typeof t.title === "string" && t.title.trim() ? t.title.trim() : undefined;
+    const rawRequest = request;
+    let title = rawTitle;
+
+    try {
+      if (title) {
+        title = substituteResources(title, validatedResources);
+      }
+      request = substituteResources(request, validatedResources);
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+
+    if (validatedResources && Object.keys(validatedResources).length > 0) {
+      const resList = Object.entries(validatedResources)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(", ");
+      const leaseScript = defaultLeaseScriptPath();
+      const root = defaultLeaseRoot();
+      const lockName = determineLockName(rawRequest, rawTitle, validatedResources);
+      const line1 = `Resources for this run (use only these; never another run's or project's): ${resList}`;
+      const line2 = `Run every command that uses one under its host-wide lock: sh ${leaseScript} --root ${root} ${lockName} -- <command>. Sandboxed harnesses need write access to ${root}.`;
+      request = `${request.trim()}\n\n${line1}\n${line2}`;
+    }
+
     let model: string | undefined;
     if (t.model !== undefined) {
       if (typeof t.model !== "string") return { ok: false, error: `tasks[${i}].model must be a string.` };
@@ -370,8 +479,21 @@ export function validateLeaderPlan(payload: unknown, defaultHarness: string): Le
     });
   }
 
-  const title = typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : "Stampede Plan";
-  return { ok: true, plan: { title, tasks } };
+  let title = typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : "Stampede Plan";
+  try {
+    title = substituteResources(title, validatedResources);
+  } catch (err) {
+    return { ok: false, error: (err as Error).message };
+  }
+
+  return {
+    ok: true,
+    plan: {
+      title,
+      tasks,
+      ...(validatedResources !== undefined ? { resources: validatedResources } : {}),
+    },
+  };
 }
 
 export function buildLeaderPrompt(opts: { leader: string; workers: string[]; marker: string }): string {
@@ -403,7 +525,7 @@ export function buildLeaderPrompt(opts: { leader: string; workers: string[]; mar
     ``,
     `Follow these rules carefully:`,
     `1. Greet the user briefly and ask what they want to build, refactor, or fix (or clarify their request if they already stated it).`,
-    `2. Inspect the repository in read-only mode as needed. Do NOT edit files directly from this Leader tab — workers will execute in isolated git worktrees.`,
+    `2. Inspect the repository in read-only mode as needed. Do NOT edit files directly from this Leader tab — workers will execute in isolated git worktrees. If the repository documents exclusive resources (simulators, emulators, devices, ports, test databases), list the ones this plan uses in a plan-level "resources" object and refer to them in requests as {{resource:NAME}}; never choose one just because it is free or running.`,
     `3. Propose a clear parallel task breakdown where independent tasks have **disjoint \`write_scope\` globs** (no two parallel tasks may touch the same file) and assign each task a \`preferred_harness\` from [${workerList}]. Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment. Tasks may optionally include \`model\` (for example claude: \"sonnet\", codex: \"gpt-5-codex\"), codex \`effort\` (low|medium|high), and ordered \`fallback\` harness names.`,
     `4. Ask the user to confirm or adjust the plan. Do NOT emit the final marker until the user explicitly approves the plan.`,
     `Never use the reserved planId "EXAMPLE" in a real plan.`,
