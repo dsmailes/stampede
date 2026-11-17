@@ -6,6 +6,7 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ### Added
 
+- Optional task `ticket` field, shown on the dashboard and in worker prompts.
 - "Balance harnesses" setup setting (default on): the dashboard shows a note when one harness has more than half of a plan of 3 or more tasks. It warns only and never reassigns tasks.
 - `stampede-lease`, a self-contained POSIX script shipped in the mod (`bin/stampede-lease`) that runs a command under a host-wide lock (`<root>/<name>.lease/`), reclaims locks from dead processes, and lists held locks with `--status`. See [docs/resources.md](docs/resources.md).
 - Optional plan field `resources` (name → value) with `{{resource:NAME}}` placeholders in task titles and requests, substituted during plan validation.
@@ -13,6 +14,7 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ### Changed
 
+- The Leader prompts mention task tickets and keeping a documented tracker current.
 - The Leader prompts in the Herdr mod and the CLI tell the Leader to assign harnesses by fit, spread the work, not favour its own harness, and give a one-line reason for each assignment.
 - The Leader prompts ask the Leader to list the exclusive resources the repository documents in the plan's `resources` and never to choose one because it is free or running.
 - When a run has resources, worker prompts (dispatch, relaunch and failover) list them and give the `stampede-lease` command to run each command that uses one under its lock.

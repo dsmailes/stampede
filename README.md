@@ -187,6 +187,11 @@ Each task in a plan can optionally specify model selection, reasoning effort, an
 - **`model`** *(optional string)*: Model ID or alias for the task's assigned harness (e.g. `sonnet`, `opus`, `haiku`, `gpt-5-codex`, `gpt-5`). Must match `/^[A-Za-z0-9._:\/-]{1,80}$/` (1 to 80 characters, alphanumeric plus `._:/-`, no spaces or shell metacharacters). When omitted or empty, the harness default (or run-level default) is used. Invalid values cause plan validation errors.
 - **`effort`** *(optional string, Codex only)*: Reasoning effort level, one of `"low"`, `"medium"`, or `"high"`. Applies to Codex whether or not an explicit `model` is specified; when `model` is omitted, Codex launches with `-c model_reasoning_effort=<effort>` using its default model. Ignored for other harnesses.
 - **`fallback`** *(optional array of strings)*: Ordered list of alternative harnesses to try if the preferred harness hits a usage or quota limit (e.g. `["codex", "agy"]`). Harness aliases are normalized (`antigravity` → `agy`), with duplicates and the preferred harness itself automatically removed.
+- **`ticket`** *(optional string)*: A card or issue reference, such as `fizzy:187` or a URL. After trimming, it must be a single-line string of at most 200 characters. When set, it is shown on the dashboard task row and passed to the worker in its instructions. Stampede never calls a tracker or stores tracker credentials.
+
+#### Issue trackers
+
+When the repository documents an issue tracker, the Leader is instructed to give each task its ticket and keep the tracker current when a round is dispatched and when it is merged. For example, a repository may use a Fizzy board through the Fizzy skill. A tracker CLI may need its own login to work from repositories outside your home folder.
 
 #### Single-Line Inline Marker Example
 
