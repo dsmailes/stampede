@@ -1765,6 +1765,7 @@ export default class StampedeMod extends View {
           ...(model ? { model } : runDefault ? { model: runDefault, modelSource: "default" } : {}),
           ...(effort ? { effort } : {}),
           fallback: fields.fallback,
+          ...(typeof t.ticket === "string" && t.ticket.trim() ? { ticket: t.ticket.trim() } : {}),
           ...(switchedFrom ? { switchedFrom } : {}),
           tabName: `${id} (${harness})`,
           branch: `stampede/${id}`,
@@ -3097,6 +3098,9 @@ export default class StampedeMod extends View {
                         )
                         .child(div().text_size(12).text_color(t.foreground).truncate().child(task.title))
                         .child(div().text_size(10.5).text_color(t.dim).truncate().child(`scope: ${(task.write_scope ?? []).join(", ")}`))
+                        .when(Boolean(task.ticket), (el) =>
+                          el.child(div().text_size(10.5).text_color(t.dim).truncate().child(`ticket: ${task.ticket}`)),
+                        )
                         .when(Boolean(task.launchError), (el) =>
                           el.child(div().text_size(10.5).text_color(t.blocked).truncate().child(task.launchError)),
                         )
