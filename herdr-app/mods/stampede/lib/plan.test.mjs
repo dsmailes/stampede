@@ -620,7 +620,7 @@ test("Leader prompt says workers branch from the checked-out branch (or base)", 
   const prompt = buildLeaderPrompt("claude", ["codex"], marker, "");
   assert.match(prompt, /branch from the checked-out branch \(or plan "base"\)/);
   assert.match(prompt, /uncommitted work/);
-  assert.ok(prompt.length < 2850, `prompt grew to ${prompt.length}`);
+  assert.ok(prompt.length < 2950, `prompt grew to ${prompt.length}`);
 });
 
 test("workerPlacement: defaults to tabs, accepts spaces, rejects unknown values as a plan issue", () => {
@@ -844,3 +844,42 @@ test("Leader prompt oversee step instructs hc usage and ignoring HERDR_ENV check
   assert.ok(overseeBullet.includes(sharedSentence));
 });
 
+
+test("task ticket: kept when valid, dropped when absent/null/empty, rejected when multi-line or too long", () => {
+  const base = { id: "t1", request: "do it", write_scope: ["src/**"] };
+  const plan = (task) => validatePlan({ approvedByUser: true, tasks: [task] });
+  assert.equal(normalizeTask({ ...base, ticket: "  fizzy:187 " }).ticket, "fizzy:187");
+  assert.equal(normalizeTask({ ...base, ticket: "https://example.com/issues/42" }).ticket, "https://example.com/issues/42");
+  assert.equal(normalizeTask({ ...base, ticket: "x".repeat(200) }).ticket, "x".repeat(200));
+  assert.equal(plan({ ...base, ticket: "fizzy:187" }).plan.tasks[0].ticket, "fizzy:187");
+  for (const ticket of [undefined, null, "", "   "]) {
+    const result = plan({ ...base, ticket });
+    assert.equal(result.ok, true);
+    assert.equal("ticket" in result.plan.tasks[0], false);
+  }
+  for (const ticket of ["fizzy:1\nfizzy:2", "a\rb", "x".repeat(201), 187, ["fizzy:187"]]) {
+    const result = plan({ ...base, ticket });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /^tasks\[0\]\.ticket \(task "t1"\) must be a single-line string of at most 200 characters\.$/);
+  }
+});
+
+test("Leader prompt asks for tickets and a documented tracker kept current", () => {
+  const prompt = buildLeaderPrompt("claude", ["codex"], marker, "");
+  const step2 = prompt.split("\n").find((l) => l.startsWith("2. "));
+  assert.ok(step2.includes(`Tasks may set "ticket" (a card or issue reference, e.g. "fizzy:187" or a URL); if the repository documents an issue tracker, give each task its ticket and update the tracker when a round is dispatched and when it is merged.`));
+  assert.match(step2, /"fallback" \(ordered alternative harnesses\), "ticket"/);
+});
+
+test("worker prompt has the ticket line only when the task has a ticket (both variants)", () => {
+  const line = "- Ticket: fizzy:187. Mention it in your commit message; update the tracker only if the task instructions say so.";
+  const task = { id: "t1", title: "T", request: "do it", write_scope: ["src/**"] };
+  for (const same of [false, true]) {
+    const withTicket = buildWorkerPrompt({ ...task, ticket: "fizzy:187" }, "main", same);
+    assert.ok(withTicket.split("\n").includes(line));
+    assert.ok(withTicket.indexOf(line) < withTicket.indexOf("Task instructions:"));
+    const without = buildWorkerPrompt(task, "main", same);
+    assert.doesNotMatch(without, /Ticket/);
+    assert.equal(buildWorkerPrompt({ ...task, ticket: "" }, "main", same), without);
+  }
+});
