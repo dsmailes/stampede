@@ -562,6 +562,8 @@ export function buildLeaderPrompt(opts: { leader: string; workers: string[]; mar
     `   - If a worker finished, verify its git commits or diffs, and report the completion evidence.`,
     ``,
     `7. You can coordinate multiple rounds of tasks in this same Leader session. Whenever a round finishes or new work is ready, simply propose the next batch of tasks, get user confirmation, and emit another handoff marker (\`${opts.marker} {"planId":"round-2", ...}\`). Stampede will automatically detect the new plan and dispatch the next round of parallel workers.`,
+    ``,
+    `8. When a task or round completes (not for routine progress updates), report the result, then recommend one concrete next step specific to this repository and the work just finished, with a one-line reason (for example: "Next: merge round-2 and run the test suite, because both workers touched the parser."). Do not end with a generic question such as "What next?" or "Anything else?". If the recommended step needs user approval (merging, pushing, dispatching a new round, destructive commands), ask for that approval before acting.`,
   ].join("\n");
 }
 
