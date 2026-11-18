@@ -1,6 +1,6 @@
 {
   "name": "stampede",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "description": "Multi-harness parallel AI coding coordinator and orchestration mod for Herdr",
   "type": "module",
