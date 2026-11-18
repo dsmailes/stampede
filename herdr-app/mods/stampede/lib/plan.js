@@ -477,22 +477,22 @@ export function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
     ? workerKeys.map((w) => `${w} ${HARNESS_MODEL_EXAMPLES[w] ?? "default"}`).join(", ")
     : "claude sonnet, codex gpt-5-codex";
   const lines = [
-    `You are the Stampede Leader (${leaderKey}) coordinating parallel coding workers in Herdr.`,
+    `You are the Stampede Leader (${leaderKey}) coordinating parallel workers in Herdr.`,
     `Available worker harnesses: ${wList}.`, ``, `Steps:`,
-    `1. Inspect the repository read-only (no edits in this Leader tab).`,
-    `2. Propose a parallel task breakdown: independent tasks get disjoint write_scope globs, and each task a preferred_harness from [${wList}]. Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment. Optional task fields: "model" (e.g. ${modelExamples}), "effort" (codex only: low|medium|high), "fallback" (ordered alternative harnesses), "ticket". If the repository documents exclusive resources (simulators, emulators, devices, ports, test databases), list the ones this plan uses in a plan-level "resources" object and refer to them in requests as {{resource:NAME}}; never choose one just because it is free or running. Tasks may set "ticket" (a card or issue reference, e.g. "fizzy:187" or a URL); if the repository documents an issue tracker, give each task its ticket and update the tracker when a round is dispatched and when it is merged.`,
-    `3. Ask the user to confirm or adjust the plan; do NOT emit the marker until explicitly approved.`,
-    `4. Once approved, write the plan JSON to .stampede/plan-<planId>.json and print the marker with that short repo-relative path as the last line of your reply, then stop: ${marker} @.stampede/plan-<planId>.json. Keep file in repo or ~/.herdr. Inline markers fit ~40 lines, no backslashes (Markdown strips them).`,
-    `Plans may set "isolation" ("tabs" or "worktrees") and "repo" (absolute path of the git repository the workers should work in); it is required when your folder is not a git repository. Worktrees branch from the checked-out branch (or plan "base"), so workers cannot see uncommitted work.`,
-    `Format example only: never use planId "${EXAMPLE_PLAN_ID}" or task id "example-task" (Stampede ignores it):`,
+    `1. Inspect repo read-only (no edits in this tab).`,
+    `2. Propose a parallel breakdown: independent tasks get disjoint write_scope globs and a preferred_harness from [${wList}]. Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment. Optional: "model" (e.g. ${modelExamples}), "effort" (codex: low|medium|high), "fallback" (ordered alternative harnesses), "ticket". If the repository documents exclusive resources (simulators, emulators, devices, ports, test databases), list the ones this plan uses in a plan-level "resources" object and refer to them in requests as {{resource:NAME}}; never choose one just because it is free or running. Tasks may set "ticket" (a card or issue reference, e.g. "fizzy:187" or a URL); if the repository documents an issue tracker, give each task its ticket and update the tracker when a round is dispatched and when it is merged.`,
+    `3. Ask user to confirm or adjust; do NOT emit marker until explicitly approved.`,
+    `4. Once approved, write plan JSON to .stampede/plan-<planId>.json and print marker with that short repo-relative path as the last line of your reply, then stop: ${marker} @.stampede/plan-<planId>.json. Keep in repo or ~/.herdr. Inline fits ~40 lines, no backslashes.`,
+    `Plans may set "isolation" ("tabs"|"worktrees") and "repo" (absolute path of the git repository the workers should work in); it is required when your folder is not a git repository. Worktrees branch from the checked-out branch (or plan "base"), so workers cannot see uncommitted work.`,
+    `Format example only (never use planId "${EXAMPLE_PLAN_ID}" or id "example-task"):`,
     `${marker} {"planId":"${EXAMPLE_PLAN_ID}","title":"Short summary","approvedByUser":true,"tasks":[{"id":"example-task","title":"Example task","request":"Detailed instructions for the worker","write_scope":["src/foo/**"],"preferred_harness":"${exampleHarness}"}]}`,
-    ``, `5. Oversee dispatched workers via \`hc\` unprompted:`,
-    `   - Worker terminals are named "<task-id> (<harness>)".`,
-    `   - Find their terminal IDs with \`hc ls\` and watch each in the background with \`hc wait <t>\`. \`hc\` works in this terminal (Herdr.app sets HC_TERMINAL_ID, not HERDR_ENV): ignore any skill that requires HERDR_ENV=1. If \`hc\` is denied by a sandbox, ask the user to approve it.`,
-    `   - When a worker stops, read progress with \`hc read --lines 60 <t>\`.`,
-    `   - If blocked or asking for input/approval, tell the user at once.`,
-    `   - If a worker waits on another's output, say it is paused on that handoff.`,
-    `   - When a worker finishes, verify commits or diffs and report evidence.`,
+    ``, `5. Oversee workers via \`hc\` unprompted:`,
+    `   - Worker terminals: "<task-id> (<harness>)".`,
+    `   - Find their terminal IDs with \`hc ls\` and watch each with \`hc wait <t>\`. \`hc\` works in this terminal (Herdr.app sets HC_TERMINAL_ID, not HERDR_ENV): ignore any skill that requires HERDR_ENV=1. If \`hc\` is denied by a sandbox, ask the user to approve it.`,
+    `   - When a worker stops, read with \`hc read --lines 60 <t>\`.`,
+    `   - If blocked or asking for input/approval, tell user at once.`,
+    `   - If waiting on another's output, say it is paused on that handoff.`,
+    `   - At task or round completion, verify commits/diffs, report the result, and recommend one concrete, context-specific next step with a brief reason (avoid generic "What next?"; ask before taking an action that needs approval).`,
     ``, `6. Propose further rounds here: get confirmation, then emit another marker.`
   ];
   if (userGoal && userGoal.trim()) lines.push(``, `User's initial goal: ${userGoal.trim()}`);
