@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HerdrAdapter, HerdrError, parseTrustDialog, detectRestartNeeded, parsePromptResult, type Runner, type RunResult } from "./herdr.js";
 
@@ -24,29 +25,51 @@ const CLAUDE = `Do you trust the files in this folder?\n\n  1. Yes, proceed\n❯
 // Claude default highlights "No, exit": ensure trust needs Down only if trust is *after* selection.
 const CLAUDE_DEFAULT_NO = `Quick safety check: trust this folder?\n\n ❯ 1. No, exit\n   2. Yes, I trust this folder\n`;
 
-test("createWorktree builds argv and parses JSON", async () => {
+function worktreeFixture(t: { after: (cleanup: () => void) => void }): string {
+  const fixture = realpathSync(mkdtempSync(join(tmpdir(), "stampede-herdr-path-")));
+  t.after(() => rmSync(fixture, { recursive: true, force: true }));
+  const repo = join(fixture, "repo with spaces");
+  mkdirSync(repo);
+  return repo;
+}
+
+test("createWorktree builds argv and passes an explicit path beside the repository", async (t) => {
+  const repo = worktreeFixture(t);
+  const root = join(dirname(repo), ".stampede-worktrees", "repo with spaces");
   const { calls, adapter } = mock(() =>
     ok({ result: { workspace: { workspace_id: "wD" }, root_pane: { pane_id: "wD:p1" }, worktree: { path: "/h/.herdr/worktrees/r/x", branch: "stampede/a; rm -rf /" } } }),
   );
-  const w = await adapter.createWorktree({ repo: "/repo", branch: "stampede/a; rm -rf /", label: "a" });
-  assert.deepEqual(calls[0], ["worktree", "create", "--cwd", "/repo", "--branch", "stampede/a; rm -rf /", "--label", "a", "--no-focus"]);
+  const w = await adapter.createWorktree({ repo, branch: "stampede/a; rm -rf /", label: "a" });
+  assert.equal(dirname(calls[0]![7]!), root);
+  assert.deepEqual(calls[0], ["worktree", "create", "--cwd", repo, "--branch", "stampede/a; rm -rf /", "--path", calls[0]![7]!, "--label", "a", "--no-focus"]);
   assert.equal(w.workspaceId, "wD");
   assert.equal(w.rootPaneId, "wD:p1");
   assert.equal(w.path, "/h/.herdr/worktrees/r/x");
   assert.equal(w.branch, "stampede/a; rm -rf /");
-  await adapter.createWorktree({ repo: "/repo", branch: "stampede/t1", base: "abc1234", label: "t1" });
-  assert.deepEqual(calls[1], ["worktree", "create", "--cwd", "/repo", "--branch", "stampede/t1", "--base", "abc1234", "--label", "t1", "--no-focus"]);
+  await adapter.createWorktree({ repo, branch: "stampede/t1", base: "abc1234", label: "t1" });
+  assert.equal(dirname(calls[1]![7]!), root);
+  assert.notEqual(calls[0]![7], calls[1]![7]);
+  assert.deepEqual(calls[1], ["worktree", "create", "--cwd", repo, "--branch", "stampede/t1", "--path", calls[1]![7]!, "--base", "abc1234", "--label", "t1", "--no-focus"]);
 });
 
-test("createWorktree path falls back to root_pane.cwd only (not workspace.cwd)", async () => {
-  const mk = (result: unknown) => mock(() => ok({ result })).adapter.createWorktree({ repo: "/r", branch: "b" });
+test("createWorktree path falls back to root_pane.cwd only (not workspace.cwd)", async (t) => {
+  const repo = worktreeFixture(t);
+  const mk = (result: unknown) => mock(() => ok({ result })).adapter.createWorktree({ repo, branch: "b" });
   assert.equal((await mk({ workspace: { workspace_id: "w" }, root_pane: { pane_id: "p", cwd: "/pane/cwd" } })).path, "/pane/cwd");
   assert.equal((await mk({ workspace: { workspace_id: "w", cwd: "/ws" }, root_pane: { pane_id: "p" } })).path, undefined);
 });
 
-test("createWorktree rejects malformed output", async () => {
+test("createWorktree rejects malformed output", async (t) => {
   const { adapter } = mock(() => okText("garbage"));
-  await assert.rejects(adapter.createWorktree({ repo: "/r", branch: "b" }), /missing workspace_id/);
+  await assert.rejects(adapter.createWorktree({ repo: worktreeFixture(t), branch: "b" }), /missing workspace_id/);
+});
+
+test("createWorktree refuses a symlinked root before calling Herdr", async (t) => {
+  const repo = worktreeFixture(t);
+  symlinkSync(repo, join(dirname(repo), ".stampede-worktrees"), "dir");
+  const { adapter, calls } = mock(() => ok({}));
+  await assert.rejects(adapter.createWorktree({ repo, branch: "b" }), /not a regular directory/);
+  assert.deepEqual(calls, []);
 });
 
 test("removeWorktree / closeWorkspace argv; errors carry code", async () => {

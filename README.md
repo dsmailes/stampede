@@ -13,7 +13,7 @@ Stampede accelerates software engineering workflows by coordinating fleets of AI
 Instead of locking developers into a single model, vendor, or agent CLI, Stampede leverages [Herdr](https://herdr.dev)'s multi-harness terminal platform to let teams combine any supported agent harness (`claude`, `codex`, `gemini`, `opencode`, `cursor`, `aider`, and more) into an orchestrated workflow:
 
 - **Leader–Worker Architecture**: A designated Leader agent analyzes the repository, gathers project requirements, and formulates a structured execution plan with non-overlapping `write_scope` globs across parallel workers.
-- **Git Worktree Isolation**: Each worker runs inside an isolated Git worktree (`~/.herdr/worktrees/<repo>/stampede-<task-id>`) on its own task branch (branching from the checked-out branch or the plan's `"base"` branch). Workers can edit, test, and commit concurrently without stepping on each other's files. Because worktrees branch from committed git history, uncommitted work in the main checkout is not visible to workers; commit any work you want workers to see.
+- **Git Worktree Isolation**: Each worker runs inside an isolated Git worktree on its own task branch (branching from the checked-out branch or the plan's `"base"` branch). New worktrees are created beside the repository under `.stampede-worktrees/<repo>/` on the same volume. Workers can edit, test, and commit concurrently without stepping on each other's files. Because worktrees branch from committed git history, uncommitted work in the main checkout is not visible to workers; commit any work you want workers to see.
 - **Deterministic Ground Truth**: Tasks transition based on actual Git commits and test runs rather than LLM self-reporting. Merges are validated and sequenced onto a unified integration branch (`stampede/integration`) with clear audit trails.
 - **Dual Runtime**:
   - **Herdr.app GPUI Mod**: A desktop UI with coordinator setup dialogs, space organization, and live status monitors for running tasks.
@@ -23,7 +23,11 @@ Instead of locking developers into a single model, vendor, or agent CLI, Stamped
 
 ## Getting Started in Herdr.app (3 Steps)
 
+Before dispatching a round, Stampede checks free space on the worker machine for `/`, `/tmp`, and the worker repository. To check more volumes, add their existing absolute directory paths to `.stampede/disk-paths.local` in the main checkout, one per line. Keep this machine-specific file local. The dashboard warns below 25 GiB, and an approved round waits if a checked volume has less than 15 GiB free. Stampede checks again automatically. If a path cannot be measured, the dashboard reports it as a warning.
+
 ### 1. Install the Stampede Mod
+
+Install Git, Node.js 22.13 or newer (with npm), Herdr.app, and the coding harnesses you want to use. Stampede has been tested live on macOS with Claude Code, Codex CLI, and Antigravity CLI. Other Herdr harnesses use the generic adapter. Linux and Windows have no documented live validation. See the [provider compatibility matrix](docs/provider-compatibility.md) for details.
 
 ```sh
 git clone https://github.com/dsmailes/stampede.git
@@ -56,7 +60,7 @@ Click **Start Coordinated Stampede →** (optionally typing your goal first):
 - Stampede opens a focused **`Leader (<harness>)`** tab in your space.
 - Discuss what you want to build or fix with the Leader. The Leader inspects the repository in read-only mode and proposes a parallel task breakdown with disjoint `write_scope` globs across your Worker harnesses. The Leader prompt's example marker uses the reserved planId `EXAMPLE`, which Stampede never dispatches, so real plans use ids like `round-1` or `round-2`.
 - Reply to approve the plan. As soon as you approve, Stampede automatically:
-  1. Creates an isolated Git worktree (`~/.herdr/worktrees/<repo>/stampede-<task-id>`) on branch `stampede/<task-id>` for each task (branching from the checked-out branch or the plan's `"base"` branch).
+  1. Creates an isolated Git worktree on branch `stampede/<task-id>` for each task (branching from the checked-out branch or the plan's `"base"` branch). For a checkout at `/path/to/projects/my-repo`, new worktrees go under `/path/to/projects/.stampede-worktrees/my-repo/`. If that location is unavailable or on a different volume, Stampede refuses to create the worktree. Integration worktrees follow the same rule.
   2. Launches each assigned Worker harness concurrently in its own worktree space (nested under your repository in the Herdr Spaces sidebar).
   3. Lets you merge all verified worker branches onto `stampede/integration` in one click (**Integrate onto `stampede/integration`**).
 
@@ -66,7 +70,9 @@ Click **Start Coordinated Stampede →** (optionally typing your goal first):
 
 Codex, Antigravity and Claude Code ask for folder trust the first time they open a new worktree. The live coordinator panel shows a blocked worker's trust prompt inline with **Trust and continue** / **Quit** / **Open tab** buttons, and ambiguous prompts offer only **Open tab**. A desktop notification fires when a worker becomes blocked.
 
-There is an opt-in **Auto-trust Stampede worktrees** toggle in the setup dialog, off by default; it only accepts unambiguous prompts, only for worktrees under `~/.herdr/worktrees/<repo>/`, at most twice per task, and always notifies. Codex warns that trust applies to the whole repository root and is saved, so it usually prompts once per repo. Stampede symlinks the repo's `node_modules` into new worktrees (excluded via `.git/info/exclude`) so workers can run tests.
+There is an opt-in **Auto-trust Stampede worktrees** toggle in the setup dialog, off by default; it only accepts unambiguous prompts for Stampede-managed worktrees, at most twice per task, and always notifies. Codex warns that trust applies to the whole repository root and is saved, so it usually prompts once per repo. Stampede symlinks the repo's `node_modules` into new worktrees (excluded via `.git/info/exclude`) so workers can run tests.
+
+Existing worktrees under `~/.herdr/worktrees/` stay where they are. Relaunch can reuse an existing worker checkout. If it has to recreate the checkout, it uses the repository volume. If an older checkout already holds `stampede/integration`, preserve its work and remove that checkout with Git before creating the new integration worktree.
 
 ### Repository Safety Rules (No Workers in Home)
 
@@ -294,6 +300,18 @@ The Herdr GPUI mod (`Cmd+Shift+S`) provides visual controls for model selection 
    - **Worker hold explanation:** When dispatch or polling is held by running workers, the dashboard header indicates which task is running and since when: `"waiting: <task> working since HH:MM"` (or `"waiting: <task> +N working since HH:MM"` if several workers are running). A task whose terminal no longer exists or whose agent status is not "working" never counts as running, preventing phantom worker holds.
    - **Concurrent hold reasons:** If a plan with `"concurrent": true` is held, the header states why: `"waiting: write scope overlaps <task>"` or `"waiting: concurrent needs worktrees"`.
    - **Persistent marker issues:** When a marker is unreadable, points to a changed plan file, has an invalid repo or base branch, or is dropped for any other reason, Stampede records the issue in `run.markerIssue`. An unreadable or dropped marker issue **stays visible** on the dashboard even when the marker line scrolls off the visible terminal screen during subsequent reads, remaining until a new marker is posted or a dispatch succeeds. Notifications continue to fire once per issue key.
+
+8. **Coordinator-Owned Worker Completion Handoff to Leader:**
+   - **Round outcome evaluation (`workerRoundOutcome`):** The coordinator monitors all workers in a dispatched round and evaluates completion only when every worker in the round has reached a terminal state. If the worker list is empty, or if any worker is still `working`, `blocked`, `unknown`, or `idle` without a settled turn (`settledTurn=true`), the round outcome is `null` and no handoff is sent. Once all workers settle, the coordinator partitions them in input order into `{ finished, stopped }`:
+     - **`finished`:** Workers with status `done`, or `idle` with `settledTurn=true`.
+     - **`stopped`:** Workers with status `gone` or `launch-error` (these are reported as stopped and are never treated as successful).
+   - **Retry & duplicate-prevention expectations:**
+     - **Whichever finishes first:** The dashboard keeps watching the workers and the Leader. It queues one summary when the workers settle and sends it when Herdr Core reports the Leader is `idle`. If Herdr Core reports `done` instead, Stampede shows the queued summary on the dashboard and posts one desktop notification. The summary remains queued until the Leader is `idle`.
+     - **During task relaunch:** Relaunching a stopped, failed, or blocked worker resets its completion state for the round. While the relaunched worker is starting or working, the round is active again (`null` outcome); once all workers settle after the relaunch, the coordinator sends an updated completion handoff for the new outcome without treating the earlier pre-relaunch state as final.
+     - **On dashboard reopen:** Completion handoff state is persisted on the shared run record rather than purely in transient view memory. Closing and reopening or reloading the live coordinator dashboard (via **`Cmd+Shift+S`** → **Show dashboard**) preserves the recorded handoff state and never re-sends a duplicate completion message for a round outcome that was already delivered.
+     - **On an ambiguous send:** If sending the completion message to the Leader terminal fails, times out, or returns an ambiguous result, the coordinator avoids tight-loop duplicate spam by tracking send attempts / in-flight state and only retrying according to its guarded backoff/retry rules (or surfacing the delivery status) so the Leader is not flooded with repeated prompts.
+   - **Git ground-truth verification still required:** A worker reaching `finished` (`done` or settled `idle`) only signals that its terminal turn ended—it does **not** guarantee valid commits. The Leader (and Stampede integration) must still verify Git ground truth (branch commits ahead of base, clean working tree, `write_scope` compliance, and tests) before merging or declaring a task verified.
+   - **Manual acceptance check:** Dispatch a two-worker round in Herdr.app and wait for both workers to finish their tasks. With a Leader that reports `idle` to Herdr Core, verify that after the second worker finishes, the coordinator automatically notifies the Leader and the Leader reports the round's results (including Git verification of both branches) **without any user prompting**.
 
 ### Limitations & Operational Constraints
 

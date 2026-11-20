@@ -7,8 +7,8 @@
 // - Preserves worker branches/worktrees on conflict or validation failure and proposes a bounded
 //   resolution task.
 import { mkdtempSync, rmSync, existsSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { prepareWorktreeRoot } from "./worktree-volume.js";
 import { defaultGitRunner, createGitAdapter, type GitAdapter, type GitRunner } from "./adapters/git.js";
 import type { TaskContract } from "./storage/contract.js";
 import type { Store, TaskRecord } from "./storage/store.js";
@@ -224,7 +224,7 @@ export async function integrateTasks(
   }
 
   // Create a dedicated temporary worktree for `integrationBranch` so the user's repo checkout is untouched
-  const tmpRoot = mkdtempSync(join(tmpdir(), "stampede-integrate-"));
+  const tmpRoot = mkdtempSync(join(prepareWorktreeRoot(opts.repo), "stampede-integrate-"));
   const intWt = join(tmpRoot, "wt");
 
   try {

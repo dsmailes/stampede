@@ -78,6 +78,25 @@ import {
 } from "./lib/runs.js";
 import { resolveLeaderFolder, focusedCwdIn, repoForFolder } from "./lib/leader-folder.js";
 import { detectUsageLimit, createLimitBook, pickFallback } from "./lib/limits.js";
+import {
+  workerRoundOutcome,
+  parseTerminalFacts,
+  classifyWorker,
+  attemptKey,
+  leaderReadiness,
+  classifySendResult,
+  buildCompletionSummary,
+  noticeKey,
+  isActiveNotice,
+  retryDelayMs,
+  MAX_SEND_ATTEMPTS,
+  CLAIM_STALE_MS,
+  CLAIM_SETTLE_MS,
+  SEND_TIMEOUT_MS,
+  SENDING_STALE_MS,
+} from "./lib/worker-completion.js";
+import { diskPaths, diskCheck } from "./lib/disk.js";
+import { PREPARE_WORKTREE_ROOT, CHECK_WORKTREE_TARGET } from "./lib/worktree-volume.js";
 
 const SETUP_KEY = "stampede.setup";
 /** All run state goes through lib/runs.js with this adapter (stampede.runs / stampede.active). */
@@ -115,6 +134,10 @@ const LAUNCH_ID_RETRIES = 20;
 const LAUNCH_GRACE_MS = 60_000;
 // Repair of tasks with null ids on poll: at most once per this long per run.
 const ID_REPAIR_INTERVAL_MS = 10_000;
+// Worker completion: core terminal facts (hc ls --all) are re-read at most this often, and a
+// snapshot older than FACTS_FRESH_MS is never used to decide anything.
+const FACTS_INTERVAL_MS = 5000;
+const FACTS_FRESH_MS = 12_000;
 
 function isLivePhase(phase) {
   return phase === "planning" || phase === "running";
@@ -351,7 +374,9 @@ function shouldAutoTrust({ enabled, dialog, task, sameCheckout, userHome, repoNa
   if (!userHome || !repoName) return false;
   const wt = typeof task?.worktree === "string" ? task.worktree : "";
   if (!wt || wt.split("/").includes("..")) return false;
-  const prefix = `${userHome.replace(/\/+$/, "")}/.herdr/worktrees/${repoName}/`;
+  const prefix = task.worktreeRoot
+    ? `${task.worktreeRoot}/`
+    : `${userHome.replace(/\/+$/, "")}/.herdr/worktrees/${repoName}/`;
   if (!wt.startsWith(prefix) || wt.length <= prefix.length) return false;
   return (acceptedCount ?? 0) < MAX_AUTO_TRUSTS_PER_TASK;
 }
@@ -489,6 +514,12 @@ export default class StampedeMod extends View {
     this.switching = new Set();
     // Last null-id repair per run (ms), see repairWorkerIds.
     this.idRepairAt = new Map();
+    // Worker completion notices (dashboard only). viewId identifies this dashboard in the run's
+    // persisted claim, so two dashboards of one run never both send.
+    this.viewId = `view-${newToken()}${newToken()}`;
+    this.coreFacts = null; // { at, map } from hc ls --all --json
+    this.coreFactsPending = false;
+    this.noticeSends = new Set(); // notice keys this view is sending right now
 
     this.goalText = "";
     this.goalInput = InputState.new({
@@ -1082,6 +1113,11 @@ export default class StampedeMod extends View {
       } catch (e) {
         warn("usage-limit watch failed:", String(e));
       }
+      try {
+        this.watchWorkerCompletion(own, cx);
+      } catch (e) {
+        warn("worker completion watch failed:", String(e));
+      }
     }
     let repaired = false;
     for (const r of runs) {
@@ -1546,6 +1582,42 @@ export default class StampedeMod extends View {
     return { resources, script: r.leaseScript, root: r.leaseRoot };
   }
 
+  async checkDispatchDisk(runId, planId, repo, machine, cx) {
+    const previous = getRun(store, runId)?.diskNotice;
+    if (previous?.hold && previous.planId === planId && previous.repo === repo && Date.now() - previous.at < SKIP_RECORD_MS) return true;
+
+    const on = machine ?? undefined;
+    const options = { on, timeout: IO_TIMEOUT_MS };
+    const configured = await withTimeout(cx, exec("cat", [`${repo}/.stampede/disk-paths.local`], options), "reading disk paths").catch(() => null);
+    const checks = await Promise.all(diskPaths(repo, configured?.code === 0 ? configured.stdout : "").map(async (path) => {
+      const result = await withTimeout(cx, exec("df", ["-Pk", path], options), "checking free disk space").catch(() => null);
+      return diskCheck(path, result);
+    }));
+    const issues = checks.filter(Boolean);
+    const hold = issues.some((item) => item.hold);
+    const latest = getRun(store, runId);
+    if (!latest || !isLivePhase(latest.phase)) return true;
+    if (issues.length || latest.diskNotice) {
+      putRun(store, { ...latest, diskNotice: issues.length ? { hold, planId, repo, at: Date.now(), lines: issues.map((item) => item.message) } : null });
+      cx.notify();
+    }
+    return hold;
+  }
+
+  async prepareWorktreeRoot(repo, on) {
+    const result = await exec("sh", ["-c", PREPARE_WORKTREE_ROOT, "stampede-worktree-root", repo], { on: on ?? undefined, timeout: IO_TIMEOUT_MS });
+    const root = result.stdout?.replace(/\r?\n$/, "") ?? "";
+    if (result.code !== 0 || !root.startsWith("/")) {
+      throw new Error(firstLine(result.stderr) || `could not prepare a worktree directory on the same volume as ${repo}`);
+    }
+    return root;
+  }
+
+  async worktreeTargetIssue(repo, path, on) {
+    const result = await exec("sh", ["-c", CHECK_WORKTREE_TARGET, "stampede-worktree-target", repo, path], { on: on ?? undefined, timeout: IO_TIMEOUT_MS });
+    return result.code === 0 ? null : firstLine(result.stderr) || `could not verify the worktree volume for ${path}`;
+  }
+
   async dispatchWorkers(runId, plan, planId, cx, markerIds = [], snapshot = null) {
     if (this.dispatching.has(runId)) return;
     const current = getRun(store, runId);
@@ -1585,11 +1657,22 @@ export default class StampedeMod extends View {
         cx.notify();
         return;
       }
+      if (await this.checkDispatchDisk(runId, planId, place.repo ?? current.repo, current.machine, cx)) return;
       // Optional plan "base": worktrees branch from it, so it must be a local branch.
       if (plan.base) {
         const verified = await gitExec(place.repo ?? current.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${plan.base}`], current.machine);
         if (!verified.ok) {
           this.refuseDispatch(runId, planId, `base branch "${plan.base}" is not a local branch`, `Create the branch, or re-emit the plan with "base" set to an existing local branch.`);
+          cx.notify();
+          return;
+        }
+      }
+      let worktreeRoot = null;
+      if (resolveIsolation(current, plan) === "worktrees") {
+        try {
+          worktreeRoot = await this.prepareWorktreeRoot(place.repo ?? current.repo, current.machine);
+        } catch (e) {
+          this.refuseDispatch(runId, planId, String(e?.message ?? e), "Make the worktree directory beside the repository writable on the same volume, then re-emit the plan.");
           cx.notify();
           return;
         }
@@ -1603,7 +1686,7 @@ export default class StampedeMod extends View {
       const latestIds = Array.isArray(latestBefore.dispatchedPlanIds) ? latestBefore.dispatchedPlanIds : [];
       if (latestIds.includes(planId)) return;
       const current2 = place.source === "plan" ? { ...latestBefore, repo: place.repo, repoName: place.repoName } : latestBefore;
-      return await this.dispatchResolved(runId, current2, plan, planId, latestIds, cx, markerIds, lease);
+      return await this.dispatchResolved(runId, current2, plan, planId, latestIds, cx, markerIds, lease, worktreeRoot);
     } finally {
       this.releaseGuard(this.dispatching, runId, since);
     }
@@ -1677,7 +1760,7 @@ export default class StampedeMod extends View {
   }
 
   /** Dispatch body; `this.dispatching` already holds runId and dispatchWorkers releases it. */
-  async dispatchResolved(runId, current, plan, planId, dispatchedIds, cx, markerIds = [], lease = null) {
+  async dispatchResolved(runId, current, plan, planId, dispatchedIds, cx, markerIds = [], lease = null, worktreeRoot = null) {
     // Isolation comes from the plan field or the run, never from the request wording.
     const isolation = resolveIsolation(current, plan);
     const wantsSameCheckout = isolation === "tabs";
@@ -1782,7 +1865,6 @@ export default class StampedeMod extends View {
     cx.notify();
 
     try {
-      const userHome = home();
       // Worktrees branch from the plan's "base" (checked in dispatchWorkers), else the checked-out branch.
       let baseBranch = plan.base;
       if (!baseBranch) {
@@ -1811,18 +1893,21 @@ export default class StampedeMod extends View {
           task.launchedAt = Date.now();
         } else {
           const slug = task.branch.replace(/[^A-Za-z0-9._-]+/g, "-");
-          const wtPath = `${userHome}/.herdr/worktrees/${updated.repoName}/${slug}`;
+          const wtPath = `${worktreeRoot}/${slug}`;
+          const volumeIssue = await this.worktreeTargetIssue(updated.repo, wtPath, updated.machine);
           const exists = (await gitExec(updated.repo, ["show-ref", "--verify", "--quiet", `refs/heads/${task.branch}`], updated.machine)).ok;
           const addArgs = exists
             ? ["worktree", "add", wtPath, task.branch]
             : ["worktree", "add", "-b", task.branch, wtPath, baseBranch];
-          const added = await gitExec(updated.repo, addArgs, updated.machine);
+          const added = volumeIssue ? { ok: false, err: volumeIssue } : await gitExec(updated.repo, addArgs, updated.machine);
           task.worktree = wtPath;
+          if (!volumeIssue) task.worktreeRoot = worktreeRoot;
           let usable = added.ok;
-          if (!added.ok) {
+          if (!added.ok && !volumeIssue) {
             // A worktree left by an earlier run on this branch is still fine to reuse; anything else blocks the task.
             const head = await gitExec(wtPath, ["rev-parse", "--abbrev-ref", "HEAD"], updated.machine).catch(() => ({ ok: false }));
-            usable = head.ok && head.out === task.branch;
+            const detected = await detectRepo(wtPath, updated.machine).catch(() => null);
+            usable = head.ok && head.out === task.branch && detected?.top === wtPath && detected.main === updated.repo;
           }
           if (!usable) {
             const reason = firstLine(added.err) || "git worktree add failed";
@@ -1916,15 +2001,23 @@ export default class StampedeMod extends View {
     try {
       const repo = activeRun.repo;
       const on = activeRun.machine;
-      const userHome = home();
-      const intPath = `${userHome}/.herdr/worktrees/${activeRun.repoName}/stampede-integration`;
+      const root = await this.prepareWorktreeRoot(repo, on);
+      const intPath = `${root}/stampede-integration`;
       const intBranch = "stampede/integration";
-
-      const exists = (await gitExec(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${intBranch}`], on)).ok;
-      const addArgs = exists
-        ? ["worktree", "add", "--force", intPath, intBranch]
-        : ["worktree", "add", "--force", "-b", intBranch, intPath, "HEAD"];
-      await gitExec(repo, addArgs, on);
+      const volumeIssue = await this.worktreeTargetIssue(repo, intPath, on);
+      if (volumeIssue) throw new Error(volumeIssue);
+      const detected = await detectRepo(intPath, on).catch(() => null);
+      if (detected?.top === intPath && detected.main === repo) {
+        const head = await gitExec(intPath, ["rev-parse", "--abbrev-ref", "HEAD"], on);
+        if (!head.ok || head.out !== intBranch) throw new Error(`${intPath} is not on ${intBranch}`);
+      } else {
+        const exists = (await gitExec(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${intBranch}`], on)).ok;
+        const addArgs = exists
+          ? ["worktree", "add", intPath, intBranch]
+          : ["worktree", "add", "-b", intBranch, intPath, "HEAD"];
+        const added = await gitExec(repo, addArgs, on);
+        if (!added.ok) throw new Error(firstLine(added.err) || `could not create ${intPath}`);
+      }
 
       let mergedCount = 0;
       for (const task of activeRun.tasks) {
@@ -2105,6 +2198,308 @@ export default class StampedeMod extends View {
     this.watchLeaderLimit(activeRun, now, cx);
     seen.add(`${activeRun.id}:leader`);
     for (const k of Object.keys(this.limitCache)) if (!seen.has(k)) delete this.limitCache[k];
+  }
+
+  /** Core terminal facts (hc ls --all --json) no older than FACTS_FRESH_MS, else null. */
+  freshCoreFacts() {
+    const f = this.coreFacts;
+    return f && Date.now() - f.at < FACTS_FRESH_MS ? f.map : null;
+  }
+
+  /** Re-reads the core's terminal list (live and finished) at most once per FACTS_INTERVAL_MS. */
+  refreshCoreFacts(cx) {
+    if (this.coreFactsPending) return;
+    if (this.coreFacts && Date.now() - this.coreFacts.at < FACTS_INTERVAL_MS) return;
+    this.coreFactsPending = true;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await withTimeout(cx, hc(["ls", "--all", "--json"]), "hc ls");
+        const map = res?.code === 0 ? parseTerminalFacts(res.stdout ?? "") : null;
+        if (map) this.coreFacts = { at: Date.now(), map };
+        else warn("hc ls --all --json gave no terminal list:", String(res?.stderr ?? res?.stdout ?? "").trim().slice(0, 200));
+      } catch (e) {
+        warn("hc ls for worker completion failed:", String(e?.message ?? e));
+      } finally {
+        this.coreFactsPending = false;
+      }
+    });
+  }
+
+  /**
+   * The run's workers not yet reported for their current attempt, with completion statuses.
+   * A carried worker is one row of run.tasks, so it is reported once, with whichever round it settles in.
+   */
+  completionEntries(r, facts) {
+    const reported = r.completionReported ?? {};
+    const now = Date.now();
+    const out = [];
+    for (const task of r.tasks ?? []) {
+      if (!task?.id || task.merged) continue;
+      const attempt = attemptKey(task);
+      if (reported[task.id] === attempt) continue;
+      const c = classifyWorker(task, {
+        facts,
+        pending: !task.terminal && !task.launchError && this.launchPending(r, task),
+        switching: this.switching.has(`${r.id}:${task.id}`),
+        now,
+        graceMs: LAUNCH_GRACE_MS,
+      });
+      out.push({ id: task.id, status: c.status, settledTurn: c.settledTurn, attempt, reason: c.reason ?? null });
+    }
+    return out;
+  }
+
+  /** Why a notice no longer describes the live run and round, or null while it still does. */
+  completionNoticeStale(r, notice) {
+    if (!r || r.phase !== "running") return "the run is no longer running";
+    if ((r.round || 0) !== notice.round) return `round ${r.round || 0} replaced round ${notice.round}`;
+    for (const w of notice.workers ?? []) {
+      const task = (r.tasks ?? []).find((x) => x.id === w.id);
+      if (!task) return `worker ${w.id} left the run`;
+      if (task.merged) return `worker ${w.id} was merged`;
+      if (attemptKey(task) !== w.attempt) return `worker ${w.id} was relaunched or switched`;
+    }
+    return null;
+  }
+
+  /** Read-modify-write of the run's notice, applied only while it is still notice `key`. */
+  patchNotice(runId, key, fn) {
+    return this.patchRun(runId, (fresh) => {
+      const cur = fresh.completionNotice;
+      if (!cur || cur.key !== key) return null;
+      const next = fn(cur, fresh);
+      return next ? { ...fresh, ...next } : null;
+    });
+  }
+
+  /** The completionReported map with the notice's worker attempts added (pruned to current tasks). */
+  reportedWith(fresh, notice) {
+    const ids = new Set((fresh.tasks ?? []).map((t) => t.id));
+    const out = {};
+    for (const [id, attempt] of Object.entries(fresh.completionReported ?? {})) if (ids.has(id)) out[id] = attempt;
+    for (const w of notice.workers ?? []) out[w.id] = w.attempt;
+    return out;
+  }
+
+  /** Records why a pending notice is not being sent (written only when the reason changes). */
+  setNoticeWaiting(runId, notice, waiting) {
+    let alert = false;
+    this.patchNotice(runId, notice.key, (n) => {
+      if (n.state !== "pending") return null;
+      alert = waiting.leaderDone === true && !n.alertedLeaderDone;
+      if (!alert && n.waiting?.reason === waiting.reason && n.waiting?.reachable === waiting.reachable) return null;
+      return { completionNotice: {
+        ...n,
+        waiting: { ...waiting, since: Date.now() },
+        alertedLeaderDone: n.alertedLeaderDone || alert,
+      } };
+    });
+    if (alert) {
+      notify({
+        title: "Stampede workers settled",
+        body: `Round ${notice.round}: ${notice.finished.length} finished, ${notice.stopped.length} stopped. The worker summary is queued until the Leader is idle.`,
+        level: "info",
+      });
+    }
+  }
+
+  /**
+   * Dashboard only, for the run it shows: once every worker of the round has settled, creates one
+   * persisted completion notice and delivers it to the Leader (advanceCompletionNotice). The notice
+   * lives in the run record, so a poll, a reopened dashboard or a second dashboard never adds another.
+   */
+  watchWorkerCompletion(r, cx) {
+    if (props()?.mode !== "dashboard") return;
+    if (!r || r.phase !== "running" || !(r.tasks ?? []).length) return;
+    this.refreshCoreFacts(cx);
+    const facts = this.freshCoreFacts();
+    const notice = r.completionNotice ?? null;
+    if (isActiveNotice(notice)) {
+      this.advanceCompletionNotice(r, notice, facts, cx);
+      return;
+    }
+    if (!facts || this.dispatching.has(r.id)) return;
+    const entries = this.completionEntries(r, facts);
+    const outcome = workerRoundOutcome(entries);
+    if (!outcome) return;
+    const round = r.round || 0;
+    const workers = entries.map(({ id, status, attempt }) => ({ id, status, attempt }));
+    const key = noticeKey(r.id, round, workers);
+    if (key === r.completionLastKey) return;
+    // Pin the Leader as resolved now; delivery goes only to this terminal.
+    const leaderTerminal = this.leaderTerminalOf(r) ?? null;
+    this.patchRun(r.id, (fresh) => {
+      if (isActiveNotice(fresh.completionNotice) || fresh.phase !== "running" || (fresh.round || 0) !== round) return null;
+      if (fresh.completionLastKey === key) return null;
+      return {
+        ...fresh,
+        completionNotice: {
+          key,
+          runId: r.id,
+          round,
+          leaderTerminal: fresh.leaderTerminal && leaderTerminal && fresh.leaderTerminal !== leaderTerminal ? null : leaderTerminal,
+          workers,
+          finished: outcome.finished,
+          stopped: outcome.stopped,
+          text: buildCompletionSummary({ round, workers, finished: outcome.finished, stopped: outcome.stopped }),
+          state: "pending",
+          attempts: 0,
+          createdAt: Date.now(),
+          claim: null,
+          waiting: null,
+        },
+      };
+    });
+    cx.notify();
+  }
+
+  /** Moves an active notice one step: supersede, wait, claim, or send (never two sends at once). */
+  advanceCompletionNotice(r, notice, facts, cx) {
+    const runId = r.id;
+    const key = notice.key;
+    const now = Date.now();
+    if (notice.state === "sending") {
+      if (this.noticeSends.has(key)) return;
+      // The sending dashboard went away mid-send: the text may have been typed, so never resend.
+      if (now - (notice.sendingAt ?? 0) > SENDING_STALE_MS) {
+        this.patchNotice(runId, key, (n, fresh) => (n.state === "sending" ? {
+          completionNotice: { ...n, state: "uncertain", lastIssue: "the dashboard sending it closed before hc send finished" },
+          completionReported: this.reportedWith(fresh, n),
+          completionLastKey: key,
+        } : null));
+        cx.notify();
+      }
+      return;
+    }
+    const stale = this.completionNoticeStale(r, notice);
+    if (stale) {
+      this.patchNotice(runId, key, (n) => (n.state !== "sending" ? { completionNotice: { ...n, state: "superseded", lastIssue: stale, supersededAt: now } } : null));
+      cx.notify();
+      return;
+    }
+    if (notice.state !== "pending") return; // failed / uncertain wait for a person
+    if (notice.nextAt && now < notice.nextAt) return;
+
+    // Delivery preconditions: the original Leader, ready for input, with the round still settled.
+    const resolved = this.leaderTerminalOf(r);
+    const pinned = notice.leaderTerminal ?? null;
+    if (!pinned) {
+      if (resolved && (!r.leaderTerminal || r.leaderTerminal === resolved)) {
+        this.patchNotice(runId, key, (n) => (n.state === "pending" && !n.leaderTerminal ? { completionNotice: { ...n, leaderTerminal: resolved } } : null));
+      } else {
+        this.setNoticeWaiting(runId, notice, { reachable: false, reason: "the Leader terminal is not known" });
+      }
+      return;
+    }
+    if (resolved !== pinned || (r.leaderTerminal && r.leaderTerminal !== pinned)) {
+      this.setNoticeWaiting(runId, notice, { reachable: false, reason: `the Leader is no longer terminal ${pinned}` });
+      return;
+    }
+    if (r.leaderLimit) return this.setNoticeWaiting(runId, notice, { reachable: true, reason: "the Leader hit a usage limit" });
+    if (this.dispatching.has(runId)) return this.setNoticeWaiting(runId, notice, { reachable: true, reason: "a plan is being dispatched" });
+    if (!facts) return;
+    const current = this.completionEntries({ ...r, completionReported: {} }, facts).filter((e) => (notice.workers ?? []).some((w) => w.id === e.id));
+    if (!workerRoundOutcome(current)) {
+      const busy = current.find((e) => e.status === "working" || e.status === "blocked" || e.status === "unknown" || (e.status === "idle" && !e.settledTurn));
+      return this.setNoticeWaiting(runId, notice, { reachable: true, reason: `worker ${busy?.id ?? "?"} is ${busy?.status ?? "active"} again` });
+    }
+    const ready = leaderReadiness(facts, pinned);
+    if (!ready.ready) return this.setNoticeWaiting(runId, notice, ready);
+
+    // Claim, then send on a later poll only if no other dashboard took the claim meanwhile.
+    const claim = notice.claim ?? null;
+    if (!claim || (claim.by !== this.viewId && now - claim.at > CLAIM_STALE_MS)) {
+      this.patchNotice(runId, key, (n) => (n.state === "pending" && (n.claim?.by ?? null) === (claim?.by ?? null)
+        ? { completionNotice: { ...n, claim: { by: this.viewId, at: now }, waiting: null } }
+        : null));
+      return;
+    }
+    if (claim.by !== this.viewId || now - claim.at < CLAIM_SETTLE_MS) return;
+    const taken = this.patchNotice(runId, key, (n) => (n.state === "pending" && n.claim?.by === this.viewId
+      ? { completionNotice: { ...n, state: "sending", sendingAt: now, sendingBy: this.viewId, waiting: null } }
+      : null));
+    if (!taken) return;
+    this.noticeSends.add(key);
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let res = null;
+      let timedOut = false;
+      let error = null;
+      try {
+        res = await withTimeout(cx, hc(["send", "--json", "--if", "idle", pinned, notice.text]), "hc send to the Leader", SEND_TIMEOUT_MS);
+      } catch (e) {
+        if (/did not finish within/.test(String(e?.message ?? e))) timedOut = true;
+        else error = e;
+      }
+      const verdict = classifySendResult(res, { timedOut, error });
+      this.noticeSends.delete(key);
+      this.finishCompletionSend(runId, key, verdict);
+      cx.notify();
+    });
+  }
+
+  /** Records a send's verdict: delivered, retry later (clearly undelivered), failed, or uncertain. */
+  finishCompletionSend(runId, key, verdict) {
+    const now = Date.now();
+    let outcome = null;
+    this.patchNotice(runId, key, (n, fresh) => {
+      if (n.state !== "sending" || n.sendingBy !== this.viewId) return null;
+      const attempts = (n.attempts ?? 0) + 1;
+      if (verdict.result === "delivered") {
+        outcome = "delivered";
+        return {
+          completionNotice: { ...n, state: "delivered", attempts, deliveredAt: now, lastIssue: null, claim: null },
+          completionReported: this.reportedWith(fresh, n),
+          completionLastKey: key,
+        };
+      }
+      if (verdict.result === "undelivered") {
+        if (attempts >= MAX_SEND_ATTEMPTS) {
+          outcome = "failed";
+          return { completionNotice: { ...n, state: "failed", attempts, lastIssue: verdict.detail, claim: null, failedAt: now } };
+        }
+        outcome = "retry";
+        return { completionNotice: { ...n, state: "pending", attempts, lastIssue: verdict.detail, claim: null, nextAt: now + retryDelayMs(attempts) } };
+      }
+      // Ambiguous: it may have been typed. Never resend on our own; a person decides.
+      outcome = "uncertain";
+      return {
+        completionNotice: { ...n, state: "uncertain", attempts, lastIssue: verdict.detail, claim: null },
+        completionReported: this.reportedWith(fresh, n),
+        completionLastKey: key,
+      };
+    });
+    const r = getRun(store, runId);
+    const name = r?.repoName ?? runId;
+    if (outcome === "failed") {
+      notify({ title: "Stampede could not reach the Leader", body: `${name}: the worker summary was not delivered after ${MAX_SEND_ATTEMPTS} tries (${verdict.detail}). Retry from the dashboard.`, level: "error" });
+    } else if (outcome === "uncertain") {
+      notify({ title: "Stampede worker summary may not have arrived", body: `${name}: ${verdict.detail}. Check the Leader before sending again from the dashboard.`, level: "info" });
+    } else if (outcome === "retry") {
+      warn(`run ${runId}: worker summary not delivered (${verdict.detail}); will retry.`);
+    }
+  }
+
+  /** Dashboard button: send a failed or uncertain notice again (still through every delivery check). */
+  retryCompletionNotice(runId, cx) {
+    const r = getRun(store, runId);
+    const n = r?.completionNotice;
+    if (!n || (n.state !== "failed" && n.state !== "uncertain")) return;
+    this.patchNotice(runId, n.key, (cur) => (cur.state === "failed" || cur.state === "uncertain"
+      ? { completionNotice: { ...cur, state: "pending", attempts: 0, nextAt: null, claim: null, waiting: null, lastIssue: null, manualRetryAt: Date.now() } }
+      : null));
+    cx.notify();
+  }
+
+  /** Dashboard button: stop trying; the person reports the round to the Leader themselves. */
+  dismissCompletionNotice(runId, cx) {
+    const r = getRun(store, runId);
+    const n = r?.completionNotice;
+    if (!n || (n.state !== "failed" && n.state !== "uncertain")) return;
+    this.patchNotice(runId, n.key, (cur, fresh) => (cur.state === "failed" || cur.state === "uncertain"
+      ? { completionNotice: { ...cur, state: "dismissed", dismissedAt: Date.now() }, completionReported: this.reportedWith(fresh, cur), completionLastKey: cur.key }
+      : null));
+    cx.notify();
   }
 
   /** True when a done worktree task has commits on its branch beyond its base (it finished). */
@@ -2491,16 +2886,19 @@ export default class StampedeMod extends View {
    */
   async relaunchWorktree(r, task, baseBranch) {
     const on = r.machine ?? null;
-    const userHome = await this.homeOn(on);
     const slug = String(task.branch ?? `stampede/${task.id}`).replace(/[^A-Za-z0-9._-]+/g, "-");
-    const wtPath = task.worktree ?? `${userHome}/.herdr/worktrees/${r.repoName}/${slug}`;
     const branch = task.branch ?? `stampede/${task.id}`;
-    const top = await gitExec(wtPath, ["rev-parse", "--show-toplevel"], on).catch(() => ({ ok: false }));
-    if (top.ok && top.out.replace(/\/+$/, "") === wtPath.replace(/\/+$/, "")) {
-      const head = await gitExec(wtPath, ["rev-parse", "--abbrev-ref", "HEAD"], on);
-      if (head.ok && head.out === branch) return { ok: true, path: wtPath, reused: true };
-      return { ok: false, reason: `${wtPath} is on ${head.out || "an unknown branch"}, not ${branch}` };
+    const oldPath = task.worktree;
+    const oldRepo = oldPath ? await detectRepo(oldPath, on).catch(() => null) : null;
+    if (oldRepo && oldRepo.top === oldPath && oldRepo.main === r.repo) {
+      const head = await gitExec(oldPath, ["rev-parse", "--abbrev-ref", "HEAD"], on);
+      if (head.ok && head.out === branch) return { ok: true, path: oldPath, root: task.worktreeRoot, reused: true };
+      return { ok: false, reason: `${oldPath} is on ${head.out || "an unknown branch"}, not ${branch}` };
     }
+    const root = await this.prepareWorktreeRoot(r.repo, on);
+    const wtPath = `${root}/${slug}`;
+    const volumeIssue = await this.worktreeTargetIssue(r.repo, wtPath, on);
+    if (volumeIssue) return { ok: false, reason: volumeIssue };
     // A worktree folder that was deleted is still registered until pruned.
     await gitExec(r.repo, ["worktree", "prune"], on);
     const exists = (await gitExec(r.repo, ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], on)).ok;
@@ -2508,7 +2906,7 @@ export default class StampedeMod extends View {
     const added = await gitExec(r.repo, args, on);
     if (!added.ok) return { ok: false, reason: `git worktree add failed: ${firstLine(added.err) || "unknown error"}` };
     await this.linkNodeModules(r.repo, wtPath, on);
-    return { ok: true, path: wtPath, reused: false };
+    return { ok: true, path: wtPath, root, reused: false };
   }
 
   /**
@@ -2541,6 +2939,7 @@ export default class StampedeMod extends View {
         }
         let folder = r.repo;
         let worktree = task.worktree ?? null;
+        let worktreeRoot = task.worktreeRoot ?? null;
         if (!sameCheckout) {
           const wt = await this.relaunchWorktree(r, task, baseBranch);
           if (!wt.ok) {
@@ -2548,6 +2947,7 @@ export default class StampedeMod extends View {
             return;
           }
           folder = worktree = wt.path;
+          worktreeRoot = wt.root ?? null;
         }
         // Same folder rule as dispatch and failover: a git repository, never the home folder.
         const detected = await detectRepo(folder, on).catch(() => null);
@@ -2614,7 +3014,7 @@ export default class StampedeMod extends View {
             tabId: res?.tab ?? null,
             terminal: res?.terminal ?? null,
             spaceId: res?.space ?? (target.kind === "tab" ? target.space : null) ?? null,
-            ...(sameCheckout ? {} : { worktree }),
+            ...(sameCheckout ? {} : { worktree, worktreeRoot }),
             baseBranch,
             relaunchCount: (x.relaunchCount ?? 0) + 1,
             relaunchedAt: Date.now(),
@@ -2876,6 +3276,7 @@ export default class StampedeMod extends View {
         .border_color(color)
         .child(div().text_size(11.5).font_semibold().text_color(color).child(title))
         .children(lines.filter(Boolean).map((line) => div().text_size(10.5).text_color(t.muted).truncate().child(line)));
+    const completionCard = isLivePhase(activeRun.phase) ? this.renderCompletionNotice(t, activeRun, notice, red, yellow) : null;
     return v_flex()
       .id("stampede-dashboard")
       .size_full()
@@ -2914,6 +3315,11 @@ export default class StampedeMod extends View {
       .when(Boolean(balanceNote), (el) =>
         el.child(div().id("stampede-harness-balance").text_size(11).text_color(yellow).truncate().child(balanceNote)),
       )
+      .when(isLivePhase(activeRun.phase) && Boolean(activeRun.diskNotice), (el) =>
+        el.child(notice("stampede-disk-notice", activeRun.diskNotice.hold ? red : yellow,
+          activeRun.diskNotice.hold ? "Dispatch paused for low disk space" : "Disk space warning",
+          activeRun.diskNotice.lines)),
+      )
       .when(!isLivePhase(activeRun.phase), (el) =>
         el.child(div().text_size(11.5).text_color(t.muted).child(`This run has ended (${activeRun.phase}). Start a new one from Configure…`)),
       )
@@ -2933,6 +3339,7 @@ export default class StampedeMod extends View {
           activeRun.leaderTerminal ? `Was ${activeRun.leaderTerminal}; it is no longer live.` : `No unique "${leaderName}" tab in space ${spaceName}.`,
         ])),
       )
+      .when(Boolean(completionCard), (el) => el.child(completionCard))
       .when(Boolean(issue), (el) =>
         el.child(notice("stampede-marker-issue", issue?.notify ? red : yellow, issue?.message ?? "", [issue?.detail])),
       )
@@ -3139,6 +3546,71 @@ export default class StampedeMod extends View {
       )
       .when(Boolean(this.statusMsg), (el) => el.child(div().text_size(11.5).text_color(t.done).child(this.statusMsg)))
       .when(Boolean(this.error), (el) => el.child(div().text_size(11.5).text_color(t.blocked).child(this.error)));
+  }
+
+  /** The run's worker-summary notice for the dashboard, or null when there is nothing to show. */
+  renderCompletionNotice(t, activeRun, notice, red, yellow) {
+    const n = activeRun.completionNotice;
+    if (!n || n.state === "superseded" || n.state === "dismissed") return null;
+    if (n.state === "delivered" && n.round !== (activeRun.round || 0)) return null;
+    const ids = (list) => (list ?? []).slice(0, 8).join(", ") + ((list ?? []).length > 8 ? ` +${list.length - 8}` : "");
+    const roundLine = [
+      `Round ${n.round}`,
+      n.finished?.length ? `finished: ${ids(n.finished)}` : null,
+      n.stopped?.length ? `stopped: ${ids(n.stopped)}` : null,
+    ].filter(Boolean).join(" · ");
+    if (n.state === "delivered") {
+      return div().id("stampede-completion-sent").text_size(10.5).text_color(t.dim).truncate()
+        .child(`Leader told the round settled ${ago(n.deliveredAt)} (${roundLine})`);
+    }
+    const button = (id, label, onClick) =>
+      div()
+        .id(id)
+        .px(7)
+        .py(2)
+        .rounded(5)
+        .bg(t.background)
+        .text_size(10.5)
+        .font_semibold()
+        .text_color(t.muted)
+        .cursor_pointer()
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => onClick(cx))
+        .child(label);
+    const actions = () =>
+      h_flex()
+        .gap(6)
+        .child(button("stampede-completion-retry", n.state === "uncertain" ? "Send again" : "Retry", (cx) => this.retryCompletionNotice(activeRun.id, cx)))
+        .child(button("stampede-completion-dismiss", "Dismiss", (cx) => this.dismissCompletionNotice(activeRun.id, cx)));
+    if (n.state === "failed") {
+      return notice("stampede-completion-failed", red, "Leader could not be reached: worker summary not sent", [
+        roundLine,
+        n.lastIssue ? `${n.attempts ?? 0} tries; last: ${n.lastIssue}` : null,
+      ]).child(actions());
+    }
+    if (n.state === "uncertain") {
+      return notice("stampede-completion-uncertain", yellow, "Worker summary may not have reached the Leader", [
+        roundLine,
+        n.lastIssue,
+        "Check the Leader's screen before sending again.",
+      ]).child(actions());
+    }
+    if (n.state === "sending") {
+      return notice("stampede-completion-sending", t.accent, "Sending the worker summary to the Leader…", [roundLine]);
+    }
+    // pending
+    const w = n.waiting;
+    const retrying = n.nextAt && Date.now() < n.nextAt;
+    if (w && w.reachable === false) {
+      return notice("stampede-completion-unreachable", red, "Leader cannot be reached for the worker summary", [
+        roundLine,
+        `${w.reason}${w.since ? ` (since ${ago(w.since)})` : ""}`,
+      ]);
+    }
+    return notice("stampede-completion-waiting", yellow, "Workers settled; summary waiting for the Leader", [
+      roundLine,
+      w ? `${w.reason}${w.since ? ` (since ${ago(w.since)})` : ""}` : retrying ? `Not delivered (${n.lastIssue ?? "refused"}); retry ${n.attempts + 1}/${MAX_SEND_ATTEMPTS} soon` : "Sending when the Leader is idle.",
+    ]);
   }
 
   renderTrustPanel(t, task, trustKey, trust, openTab) {
@@ -3537,7 +4009,7 @@ export default class StampedeMod extends View {
               .child(this.autoTrustWorktrees ? "On" : "Off"),
           )
           .child(div().text_size(12).text_color(t.foreground).child("Auto-trust Stampede worktrees"))
-          .child(div().text_size(10.5).text_color(t.dim).truncate().child("accepts folder trust only under ~/.herdr/worktrees/<repo>/, max 2 per task")),
+          .child(div().text_size(10.5).text_color(t.dim).truncate().child("accepts folder trust only for Stampede worktrees, max 2 per task")),
       )
       .child(
         h_flex()

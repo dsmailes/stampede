@@ -5,7 +5,7 @@ import { planTask, runTask, runTasks, statusView, buildPrompt, policyFor } from 
 import { HerdrError, type HerdrAdapter } from "./adapters/herdr.js";
 import type { GitAdapter } from "./adapters/git.js";
 import { classifyScope } from "./adapters/git.js";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -230,8 +230,12 @@ test("store: attachWorktree requires lease", () => {
   assert.throws(() => store.attachWorktree("z", { worktreePath: "/p", branch: "b", workspaceId: "w" }), /not leased/);
 });
 
-test("trust accepted, then status blocked => not_ready, no prompt sent", async () => {
+test("trust accepted, then status blocked => not_ready, no prompt sent", async (t) => {
   const { HerdrAdapter } = await import("./adapters/herdr.js");
+  const fixture = mkdtempSync(join(tmpdir(), "stampede-trust-fixture-"));
+  t.after(() => rmSync(fixture, { recursive: true, force: true }));
+  const repo = join(fixture, "repo");
+  mkdirSync(repo);
   let reads = 0;
   const herdrCalls: string[][] = [];
   const realHerdr = new HerdrAdapter(async (argv) => {
@@ -254,7 +258,7 @@ test("trust accepted, then status blocked => not_ready, no prompt sent", async (
     return { code: 0, stdout: "{}", stderr: "" };
   });
   const { store, git } = setup();
-  const r = await runTask({ store, herdr: realHerdr, git }, "t1", { ...opts, autoApproveTrust: true });
+  const r = await runTask({ store, herdr: realHerdr, git }, "t1", { ...opts, repo, autoApproveTrust: true });
   assert.equal(r.status, "failed");
   assert.match(r.reason!, /not_ready/);
   assert.ok(!herdrCalls.some((c) => c[1] === "prompt"));

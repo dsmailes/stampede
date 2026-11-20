@@ -4,6 +4,18 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ## [Unreleased]
 
+## [0.4.0-rc.1]
+
+### Added
+
+- The Herdr.app dashboard checks disk space before dispatch. It warns below 25 GiB and holds new rounds below 15 GiB.
+- The Herdr.app dashboard queues a worker completion summary for the Leader. It sends once Herdr Core reports the Leader is idle and posts a desktop notification if the Leader is marked done.
+
+### Changed
+
+- New worker and integration worktrees stay on the repository's volume. Existing checkouts can still be reused for worker relaunches.
+- The quickstart lists Node.js 22.13+ and the platforms and harnesses with documented live validation.
+
 ## [0.3.0] - 2026-11-18
 
 ### Added
@@ -77,7 +89,8 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 - Persist task contracts and leases in SQLite, with dependency scheduling, status reporting, crash recovery, and rate-limit cooldowns.
 - Support project initialization, harness discovery, and configurable integration validation commands.
 
-[Unreleased]: https://github.com/dsmailes/stampede/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/dsmailes/stampede/compare/v0.4.0-rc.1...HEAD
+[0.4.0-rc.1]: https://github.com/dsmailes/stampede/compare/v0.3.0...v0.4.0-rc.1
 [0.3.0]: https://github.com/dsmailes/stampede/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/dsmailes/stampede/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/dsmailes/stampede/releases/tag/v0.2.0

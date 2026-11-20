@@ -3,6 +3,9 @@
 // - All pane/harness output is untrusted data: it is parsed, never executed or interpolated.
 // - Nothing here asserts task success; callers must verify via git ground truth.
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { prepareWorktreeRoot } from "../worktree-volume.js";
 
 // ---------- runner boundary (mockable) ----------
 export interface RunResult {
@@ -266,7 +269,10 @@ export class HerdrAdapter {
   }
 
   async createWorktree(o: { repo: string; branch: string; base?: string; label?: string; focus?: boolean }): Promise<WorktreeInfo> {
-    const argv = ["worktree", "create", "--cwd", o.repo, "--branch", o.branch];
+    const root = prepareWorktreeRoot(o.repo);
+    const slug = (o.label ?? o.branch).replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 40);
+    const path = join(root, `worker-${slug}-${randomUUID()}`);
+    const argv = ["worktree", "create", "--cwd", o.repo, "--branch", o.branch, "--path", path];
     if (o.base) argv.push("--base", o.base);
     if (o.label) argv.push("--label", o.label);
     if (!o.focus) argv.push("--no-focus");
