@@ -4,7 +4,7 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ## [Unreleased]
 
-## [0.4.0-rc.1]
+## [0.4.0] - 2026-11-27
 
 ### Added
 
@@ -89,8 +89,8 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 - Persist task contracts and leases in SQLite, with dependency scheduling, status reporting, crash recovery, and rate-limit cooldowns.
 - Support project initialization, harness discovery, and configurable integration validation commands.
 
-[Unreleased]: https://github.com/dsmailes/stampede/compare/v0.4.0-rc.1...HEAD
-[0.4.0-rc.1]: https://github.com/dsmailes/stampede/compare/v0.3.0...v0.4.0-rc.1
+[Unreleased]: https://github.com/dsmailes/stampede/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/dsmailes/stampede/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/dsmailes/stampede/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/dsmailes/stampede/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/dsmailes/stampede/releases/tag/v0.2.0
