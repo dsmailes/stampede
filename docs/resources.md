@@ -100,8 +100,8 @@ Stampede's locks and those scripts block each other correctly as long as they sh
 **Lock folder** (first match wins):
 
 1. `$STAMPEDE_LEASE_ROOT`, if set;
-2. `leaseRoot` in the saved Stampede setup, if set (there is no setup UI for it yet; edit the saved
-   setup by hand);
+2. `leaseRoot` in the saved Stampede setup, if set (Herdr.app only; there is no setup UI for it yet,
+   so edit the saved setup by hand. The CLI skips this step);
 3. `~/.herdr/leases`.
 
 All runs and tools that should exclude each other must use the same folder. If your projects already
@@ -139,7 +139,7 @@ stampede-lease --status [--root DIR]
   does not read the Stampede setup, which is why worker prompts always pass `--root` explicitly.
 - `--timeout`: how long to wait for the lock, in seconds. Default: 1800.
 - `NAME` may only contain `[A-Za-z0-9_.-]`; anything else exits with status 2.
-- The root is checked for write access before waiting. If it is not writable, the script exits 1
+- The root is created if it is missing and checked for write access before waiting. If it is not writable, the script exits 1
   with a message asking you to grant write access to the root.
 - While waiting, it prints the holder's pid and command once.
 - A lock whose owner pid is no longer running is reclaimed (renamed aside, then removed). A lock
@@ -148,7 +148,8 @@ stampede-lease --status [--root DIR]
 - On timeout it exits 1 and prints the owner record.
 - `INT`, `TERM` and `HUP` are forwarded to the command; the lock is always released on exit.
 
-`--status` lists held locks (name, pid, alive or dead, acquired_at) and changes nothing:
+`--status` lists held locks (name, pid, `alive`, `dead` or `malformed`, acquired_at) and changes
+nothing:
 
 ```sh
 sh ~/.config/herdr-app/mods/stampede/bin/stampede-lease --status --root ~/.herdr/leases
