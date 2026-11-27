@@ -8,8 +8,8 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ### Added
 
-- The Herdr.app dashboard checks disk space before dispatch. It warns below 25 GiB and holds new rounds below 15 GiB.
-- The Herdr.app dashboard queues a worker completion summary for the Leader. It sends once Herdr Core reports the Leader is idle and posts a desktop notification if the Leader is marked done.
+- The Herdr.app dashboard checks disk space before dispatch for `/`, `/tmp`, the worker repository and up to eight extra paths listed in `.stampede/disk-paths.local`. It warns below 25 GiB and holds new rounds below 15 GiB.
+- The Herdr.app dashboard queues a worker completion summary for the Leader. It sends once Herdr Core reports the Leader is idle and posts a desktop notification if the Leader is marked done. A refused send is retried up to four attempts in all; a send that may already have been typed is never repeated automatically.
 
 ### Changed
 
