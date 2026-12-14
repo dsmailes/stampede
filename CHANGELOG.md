@@ -4,7 +4,7 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ## [Unreleased]
 
-## [0.5.0]
+## [0.5.0] - 2026-12-14
 
 ### Added
 
