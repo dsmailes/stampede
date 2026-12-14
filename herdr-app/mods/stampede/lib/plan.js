@@ -616,15 +616,20 @@ export function assignTaskResources(needs, resources, held) {
   for (const name of needs) {
     const declared = resources[name];
     const choices = parseResourceRange(declared) ?? [declared];
-    const value = choices.find((choice) => !held.has(choice));
+    const value = choices.find((choice) => !held.has(resourceLockName(name, choice)));
     if (value === undefined) return { waitingFor: `${name}=${declared}` };
     assigned[name] = value;
   }
   return { resources: assigned };
 }
 
-export function taskResourceValues(task) {
-  return (task.needs ?? []).map((name) => task.resources?.[name]).filter((value) => value !== undefined);
+export function taskResourceLockNames(task) {
+  const locks = [];
+  for (const name of task.needs ?? []) {
+    const value = task.resources?.[name];
+    if (value !== undefined) locks.push(resourceLockName(name, value));
+  }
+  return locks;
 }
 
 /** "name=value, …" for prompts and the dashboard; "" when there are none. */

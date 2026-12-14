@@ -65,7 +65,7 @@ import {
   normalizeTaskResources,
   scalarResources,
   assignTaskResources,
-  taskResourceValues,
+  taskResourceLockNames,
   substituteResources,
 } from "./lib/plan.js";
 import { resolveWorkerRepo, isHomeFolder } from "./lib/worker-folder.js";
@@ -1949,15 +1949,15 @@ export default class StampedeMod extends View {
   }
 
   /** Explicit needs are exclusive across runs on the same machine. */
-  heldResourceValues(r, taskId) {
+  heldResourceLocks(r, taskId) {
     const held = new Set();
     for (const other of listRuns(store)) {
       if ((other.machine ?? null) !== (r.machine ?? null)) continue;
       for (const task of other.tasks ?? []) {
         if (other.id === r.id && task.id === taskId) continue;
-        const values = taskResourceValues(task);
-        if (values.length && this.holdsTaskResources(other, task)) {
-          for (const value of values) held.add(value);
+        const locks = taskResourceLockNames(task);
+        if (locks.length && this.holdsTaskResources(other, task)) {
+          for (const lock of locks) held.add(lock);
         }
       }
     }
@@ -1969,7 +1969,7 @@ export default class StampedeMod extends View {
     const r = getRun(store, runId);
     const task = r?.tasks?.find((row) => row.id === taskId);
     if (!task?.resourceQueue || r.phase !== "running") return null;
-    const assignment = assignTaskResources(task.needs, task.resourceQueue.resources, this.heldResourceValues(r, taskId));
+    const assignment = assignTaskResources(task.needs, task.resourceQueue.resources, this.heldResourceLocks(r, taskId));
     if (assignment.waitingFor) {
       if (task.resourceQueue.waitingFor !== assignment.waitingFor) {
         this.updateTask(runId, taskId, (row) => ({ ...row, resourceQueue: { ...row.resourceQueue, waitingFor: assignment.waitingFor } }));
@@ -2856,10 +2856,10 @@ export default class StampedeMod extends View {
   /** Replacement attempts keep the original assignment and must reserve it before starting. */
   reserveReplacementResources(r, task) {
     if (task.resourceQueue || task.resourceStarting) return false;
-    const values = taskResourceValues(task);
-    if (!values.length) return true;
-    const held = this.heldResourceValues(r, task.id);
-    if (values.some((value) => held.has(value))) return false;
+    const locks = taskResourceLockNames(task);
+    if (!locks.length) return true;
+    const held = this.heldResourceLocks(r, task.id);
+    if (locks.some((lock) => held.has(lock))) return false;
     this.updateTask(r.id, task.id, (row) => ({ ...row, resourceStarting: true }));
     return true;
   }

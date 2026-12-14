@@ -128,18 +128,21 @@ test("range assignments are distinct while held and their values reach the promp
   assert.equal(mod.reserveReplacementResources(getRun(store, r.id), tasks(r.id)[1]), false);
 });
 
-test("needs hold the same value across runs, even when declared with different names", async () => {
+test("needs hold by resource name and value across runs", async () => {
   const { tasks, newRun, dispatch, poll } = fixture();
   const first = newRun("one", "space");
   const other = newRun("two", "other-space");
   await dispatch(first, { port: "3001" }, [task("first", ["port"])]);
-  await dispatch(other, { apiPort: "3001" }, [task("other", ["apiPort"], "apiPort")]);
-  assert.equal(opened.length, 1);
-  assert.equal(tasks(other.id)[0].resourceQueue.waitingFor, "apiPort=3001");
+  await dispatch(other, { port: "3001", sim: "3001" }, [
+    task("simulator", ["sim"], "sim"), task("same-port", ["port"]),
+  ]);
+  assert.deepEqual(opened.map((worker) => worker.name), ["first (codex)", "simulator (codex)"]);
+  assert.equal(tasks(other.id)[0].resourceQueue, null);
+  assert.equal(tasks(other.id)[1].resourceQueue.waitingFor, "port=3001");
   workers.get(tasks(first.id)[0].terminal).state = "finished";
   await poll(other.id);
-  assert.equal(opened.length, 2);
-  assert.match(opened[1].task, /apiPort-3001/);
+  assert.equal(opened[2].name, "same-port (codex)");
+  assert.match(opened[2].task, /port-3001/);
 });
 
 test("a concurrent round carries queued tasks and keeps their original launch context", async () => {

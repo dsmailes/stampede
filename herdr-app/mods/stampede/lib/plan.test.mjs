@@ -831,12 +831,12 @@ test("range placeholders require needs in both title and request", () => {
 
 test("resource assignment selects available values for all needs and omits unrequested ranges", () => {
   const resources = { port: "3001-3003", device: UDID, spare: "4001-4002" };
-  const held = new Set(["3001", "3003"]);
+  const held = new Set([resourceLockName("port", "3001"), resourceLockName("port", "3003")]);
   assert.deepEqual(assignTaskResources(["port", "device"], resources, held), { resources: { port: "3002", device: UDID } });
-  held.add(UDID);
+  held.add(resourceLockName("device", UDID));
   assert.deepEqual(assignTaskResources(["port", "device"], resources, held), { waitingFor: `device=${UDID}` });
-  assert.equal(held.has("3002"), false);
-  held.add("3002");
+  assert.equal(held.has(resourceLockName("port", "3002")), false);
+  held.add(resourceLockName("port", "3002"));
   assert.deepEqual(assignTaskResources(["port"], resources, held), { waitingFor: "port=3001-3003" });
 });
 
