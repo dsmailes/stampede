@@ -4,6 +4,17 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ## [Unreleased]
 
+## [0.5.0]
+
+### Added
+
+- Optional task `needs` field (array of plan-level resource names) so tasks needing the same concrete resource value wait and run one after the other; unknown names are rejected during plan validation. See [docs/resources.md](docs/resources.md).
+- Integer range values in plan `resources` (such as `"3001-3009"`, inclusive, at most 64 values) that assign each task listing the range in `needs` its own value for `{{resource:NAME}}` placeholders.
+
+### Changed
+
+- Any resource value shaped like `A-B` (integers separated by a hyphen) is now treated as a range and validated (start no greater than end, at most 64 values), so values like `2024-01` or `1-100` are rejected even if no task needs them and plans that used them as plain strings must change them.
+
 ## [0.4.0] - 2026-11-27
 
 ### Added
@@ -89,7 +100,8 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 - Persist task contracts and leases in SQLite, with dependency scheduling, status reporting, crash recovery, and rate-limit cooldowns.
 - Support project initialization, harness discovery, and configurable integration validation commands.
 
-[Unreleased]: https://github.com/dsmailes/stampede/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/dsmailes/stampede/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/dsmailes/stampede/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/dsmailes/stampede/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/dsmailes/stampede/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/dsmailes/stampede/compare/v0.2.0...v0.2.1

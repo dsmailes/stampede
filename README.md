@@ -19,6 +19,45 @@ Instead of locking developers into a single model, vendor, or agent CLI, Stamped
   - **Herdr.app GPUI Mod**: A desktop UI with coordinator setup dialogs, space organization, and live status monitors for running tasks.
   - **Headless CLI / TUI Plugin**: Terminal-driven multi-agent orchestration backed by SQLite task leases, DAG verification, crash recovery, and rate-limit failover.
 
+### Architecture
+
+```mermaid
+flowchart TD
+    User["User"] <-->|"goal & approval"| Leader["Leader harness"]
+    Leader --> Marker["Plan marker (STAMPEDE_PLAN_#lt;token#gt;)"]
+    Marker --> Coord["Stampede mod / CLI coordinator"]
+    subgraph Worktrees["Per-task worktrees (stampede/#lt;task-id#gt; branches)"]
+        direction LR
+        W1["Claude worker"]
+        W2["Codex worker"]
+        W3["Antigravity worker"]
+    end
+    Coord -->|"dispatch"| Worktrees
+    Worktrees -->|"commits"| Verify["Git ground-truth verification"]
+    Verify -->|"serial integration"| Integrate["stampede/integration"]
+```
+
+### Round Lifecycle
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant Leader as Leader harness
+    participant Coord as Stampede coordinator
+    participant Workers as Workers (worktrees)
+    participant Git as Git repo
+
+    Leader->>User: Propose plan (tasks & write_scope)
+    User->>Leader: Approve plan
+    Leader->>Coord: Emit plan marker (file or inline)
+    Coord->>Workers: Create stampede/#lt;task-id#gt; worktrees & dispatch
+    Workers->>Git: Edit, test, and commit on task branches
+    Workers-->>Coord: Workers settle (done / settled idle)
+    Coord->>Leader: Completion handoff (when Leader is idle)
+    Leader->>Git: Verify commits, clean tree, write_scope & tests
+    Coord->>Git: Serially integrate onto stampede/integration
+```
+
 ---
 
 ## Getting Started in Herdr.app (3 Steps)
@@ -101,8 +140,11 @@ Stampede tracks one run per Herdr space, so you can run separate stampedes in se
 Two runs in different spaces must not share a simulator, emulator, port or test database. A plan can name the ones it uses in a top-level `resources` object and refer to them in task text as `{{resource:NAME}}`:
 
 ```json
-"resources": { "simulator": "14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E", "port": "3001" }
+"resources": { "simulator": "14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E", "port": "3001-3009" }
 ```
+
+- **Task `needs`:** A task can list plan-level resource names in an optional `"needs"` array (for example `"needs": ["simulator", "port"]`). Two tasks needing the same concrete resource value never run at the same time: the later one waits and starts when the first finishes. Unknown resource names fail plan validation. Plans without `needs` behave as before.
+- **Resource ranges:** A resource value like `"3001-3009"` (inclusive integers, at most 64 values) gives each task that needs it its own value, and `{{resource:NAME}}` resolves to that task's value. A task that uses a range placeholder must list the range in `needs`.
 
 Stampede substitutes the values during validation, lists them in every worker prompt, and tells workers to run each command that uses one under a host-wide lock with the bundled `stampede-lease` script (`sh ~/.config/herdr-app/mods/stampede/bin/stampede-lease --root <root> simulator-<UDID> -- <command>`). Locks live in `$STAMPEDE_LEASE_ROOT`, else the setup's `leaseRoot`, else `~/.herdr/leases`. If another live run in a different space uses the same resource, the dashboard shows a yellow notice; it warns only. Stampede never picks, boots or stops a resource: the repository defines what its resources are and how to start and stop them. See [`docs/resources.md`](docs/resources.md).
 
@@ -194,6 +236,7 @@ Each task in a plan can optionally specify model selection, reasoning effort, an
 - **`effort`** *(optional string, Codex only)*: Reasoning effort level, one of `"low"`, `"medium"`, or `"high"`. Applies to Codex whether or not an explicit `model` is specified; when `model` is omitted, Codex launches with `-c model_reasoning_effort=<effort>` using its default model. Ignored for other harnesses.
 - **`fallback`** *(optional array of strings)*: Ordered list of alternative harnesses to try if the preferred harness hits a usage or quota limit (e.g. `["codex", "agy"]`). Harness aliases are normalized (`antigravity` → `agy`), with duplicates and the preferred harness itself automatically removed.
 - **`ticket`** *(optional string)*: A card or issue reference, such as `fizzy:187` or a URL. After trimming, it must be a single-line string of at most 200 characters. When set, it is shown on the dashboard task row and passed to the worker in its instructions. Stampede never calls a tracker or stores tracker credentials.
+- **`needs`** *(optional array of strings)*: Plan-level resource names from `resources` that the task uses. Tasks needing the same concrete resource value wait and run one after the other; range resources (such as `"3001-3009"`, inclusive, at most 64 values) assign each task its own value for `{{resource:NAME}}`. Unknown names and range placeholders missing from `needs` fail plan validation. See [`docs/resources.md`](docs/resources.md).
 
 #### Issue trackers
 
@@ -421,7 +464,7 @@ Harness names are case-insensitive, and `antigravity` is accepted as an alias fo
 
 - [`herdr-app/RECIPE.md`](herdr-app/RECIPE.md) — Herdr.app mod specification (`herdr.dev/mods` format).
 - [`docs/model-selection-and-failover.md`](docs/model-selection-and-failover.md) — Comprehensive guide to model selection, reasoning effort flags, limit detection, and worktree failover.
-- [`docs/resources.md`](docs/resources.md) — Resources and host-wide locks: the plan `resources` field, `{{resource:NAME}}` placeholders, `stampede-lease`, lock folder and the cross-run notice.
+- [`docs/resources.md`](docs/resources.md) — Resources and host-wide locks: the plan `resources` field, task `needs`, integer ranges, `{{resource:NAME}}` placeholders, `stampede-lease`, lock folder and the cross-run notice.
 - [`docs/herdr-api-mapping.md`](docs/herdr-api-mapping.md) — Verified Herdr CLI schemas, error codes, and operational behavior.
 - [`docs/provider-compatibility.md`](docs/provider-compatibility.md) — Herdr harness compatibility matrix (including harness aliases such as `antigravity` → `agy`), rate-limit handling, and folder-trust behavior.
 - [`skills/swarm-leader/SKILL.md`](skills/swarm-leader/SKILL.md) — Leader harness skill for conversational planning and orchestration.
