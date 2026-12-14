@@ -55,8 +55,10 @@ Validation rules (anything else is a plan validation error):
 
 In a task's `title` or `request`, `{{resource:NAME}}` is replaced with the value while the plan is
 validated. Every later prompt for that task (first dispatch, **Relaunch** and usage-limit failover)
-therefore carries the concrete value, not the placeholder. A placeholder whose NAME is not in
-`resources` is a validation error that lists the known names.
+therefore carries the concrete value, not the placeholder. For a range resource, `{{resource:NAME}}`
+resolves to the value assigned to that task, and the task must list `NAME` in `needs` (see
+[Section 2](#2-task-needs-and-resource-ranges)). A placeholder whose NAME is not in `resources` is a
+validation error that lists the known names.
 
 The Leader is told about this: if the repository documents exclusive resources (simulators,
 emulators, devices, ports, test databases), it lists the ones the plan uses in `resources`, refers to
@@ -82,7 +84,77 @@ Plans without `resources` behave exactly as before: no extra prompt lines, no he
 
 ---
 
-## 2. Lock names and the lock folder
+## 2. Task `needs` and resource ranges
+
+### Task `needs`
+
+A task may set an optional `needs` array listing plan-level resource names from `resources`:
+
+- Two tasks that need the same concrete resource value never run at the same time. The later task
+  waits and starts once the earlier one finishes.
+- Every name in `needs` must exist in the plan's top-level `resources` object; unknown names are
+  rejected when the plan is validated.
+- Plans without `needs` behave as before.
+
+### Resource ranges
+
+A resource value can be an inclusive integer range such as `"3001-3009"` (at most 64 values):
+
+- Each task that lists the range in `needs` gets its own value from the range (for example `3001`,
+  then `3002`, and so on).
+- Inside that task's `title` and `request`, `{{resource:NAME}}` resolves to the value assigned to
+  that task, and its worker prompt and lock name use that concrete value.
+- If more tasks need the range than there are values in it, later tasks wait until an earlier task
+  finishes and frees its value.
+- Any task that uses a range placeholder (`{{resource:NAME}}`) must list `NAME` in its `needs`
+  array; otherwise plan validation fails.
+
+### Example
+
+```json
+{
+  "planId": "round-8",
+  "approvedByUser": true,
+  "resources": {
+    "simulator": "14BD4FAE-EC77-4609-B45D-A0B2CE8F0C2E",
+    "port": "3001-3009"
+  },
+  "tasks": [
+    {
+      "id": "login-ui",
+      "harness": "claude",
+      "title": "Fix login flow on {{resource:simulator}}",
+      "request": "Run the UI tests on {{resource:simulator}} against port {{resource:port}}.",
+      "write_scope": ["App/Login/**"],
+      "needs": ["simulator", "port"]
+    },
+    {
+      "id": "checkout-ui",
+      "harness": "codex",
+      "title": "Fix checkout flow on {{resource:simulator}}",
+      "request": "Run the UI tests on {{resource:simulator}} against port {{resource:port}}.",
+      "write_scope": ["App/Checkout/**"],
+      "needs": ["simulator", "port"]
+    },
+    {
+      "id": "api-e2e",
+      "harness": "agy",
+      "title": "Add API e2e test on port {{resource:port}}",
+      "request": "Start the server on port {{resource:port}} and run the e2e suite.",
+      "write_scope": ["server/e2e/**"],
+      "needs": ["port"]
+    }
+  ]
+}
+```
+
+In this plan, `login-ui` and `api-e2e` can run in parallel: `login-ui` gets `simulator` and port
+`3001`, while `api-e2e` gets port `3002`. `checkout-ui` also needs `simulator`, so it waits until
+`login-ui` finishes before starting.
+
+---
+
+## 3. Lock names and the lock folder
 
 **Lock name** for a resource is `<name>-<value>`, with every character outside `[A-Za-z0-9_.-]`
 replaced by `_`, cut to 100 characters.
@@ -123,7 +195,7 @@ Any tool that writes this format interoperates with `stampede-lease`.
 
 ---
 
-## 3. `stampede-lease`
+## 4. `stampede-lease`
 
 A self-contained POSIX `sh` script with no dependencies beyond macOS/Linux base tools. The Herdr mod
 installer copies it to `~/.config/herdr-app/mods/stampede/bin/stampede-lease`. Stampede puts no
@@ -164,7 +236,7 @@ command with the permission the harness asks for.
 
 ---
 
-## 4. Cross-run notice (warn only)
+## 5. Cross-run notice (warn only)
 
 Each run's dashboard shows a muted header line when the run has resources, roughly
 **Resources: simulator=14BD…, port=3001**.
@@ -179,7 +251,7 @@ the runs should really use different devices or ports.
 
 ---
 
-## 5. Examples
+## 6. Examples
 
 ### iOS simulator
 
@@ -259,7 +331,4 @@ each other.
 
 ## Not yet
 
-- Task-level `"needs": ["simulator"]`, so dispatch does not start more tasks than a space has
-  resources.
-- Ranges (for example `"port": "3001-3009"`) handed out one per worker.
 - Per-space default resources in the setup view.
