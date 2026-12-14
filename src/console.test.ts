@@ -1070,20 +1070,24 @@ test("console: buildLeaderPrompt contains ticket guidance in step 3 and updated 
 
 
 
-test("console: validateLeaderPlan validates task needs", () => {
+test("console: validateLeaderPlan validates task needs and defers placeholders for tasks with needs", () => {
   const base = {
     approvedByUser: true,
     resources: { sim: "SIM-1", port: "4000" },
-    tasks: [{ id: "a", request: "Use {{resource:sim}}", write_scope: ["src/a/**"] }],
+    tasks: [{ id: "a", title: "On {{resource:sim}}", request: "Use {{resource:sim}}", write_scope: ["src/a/**"] }],
   };
-  const withNeeds = (needs: unknown, extra: Record<string, unknown> = {}) =>
-    validateLeaderPlan({ ...base, ...extra, tasks: [{ ...base.tasks[0], needs }] }, "claude");
+  const withNeeds = (needs: unknown) =>
+    validateLeaderPlan({ ...base, tasks: [{ ...base.tasks[0], needs }] }, "claude");
 
   const ok = withNeeds(["sim"]);
   assert.ok(ok.ok);
   if (ok.ok) {
-    assert.deepEqual(ok.plan.tasks[0]!.resourceLocks, ["sim-SIM-1"]);
-    assert.match(ok.plan.tasks[0]!.request, / sim-SIM-1 -- <command>/);
+    const t = ok.plan.tasks[0]!;
+    assert.deepEqual(t.needs, ["sim"]);
+    assert.deepEqual(t.resources, { sim: "SIM-1", port: "4000" });
+    // Unresolved until the task is scheduled; no Resources/lease lines yet
+    assert.equal(t.title, "On {{resource:sim}}");
+    assert.equal(t.request, "Use {{resource:sim}}");
   }
 
   const dup = withNeeds(["sim", "sim"]);
@@ -1107,79 +1111,73 @@ test("console: validateLeaderPlan validates task needs", () => {
     if (!r.ok) assert.match(r.error, /needs must be an array of plan resource names/);
   }
 
-  // Plans without needs keep their previous shape
-  const none = validateLeaderPlan(base, "claude");
-  assert.ok(none.ok);
-  if (none.ok) assert.equal(none.plan.tasks[0]!.resourceLocks, undefined);
+  // A task with needs still has every placeholder checked at validation
+  const badRef = validateLeaderPlan(
+    { ...base, tasks: [{ request: "Use {{resource:nope}}", write_scope: ["src/a/**"], needs: ["sim"] }] },
+    "claude",
+  );
+  assert.equal(badRef.ok, false);
+  if (!badRef.ok) assert.match(badRef.error, /Unknown resource "nope"/);
 });
 
-test("console: parseResourceRange accepts A-B ranges of at most 64 values", () => {
-  assert.deepEqual(parseResourceRange("3001-3004"), { start: 3001, end: 3004 });
-  assert.deepEqual(parseResourceRange("7-7"), { start: 7, end: 7 });
-  assert.deepEqual(parseResourceRange("1-64"), { start: 1, end: 64 });
-  assert.equal(parseResourceRange("SIM-1"), null);
-  assert.equal(parseResourceRange("3001"), null);
-  assert.match((parseResourceRange("5-3") as { error: string }).error, /greater than end/);
-  assert.match((parseResourceRange("1-65") as { error: string }).error, /at most 64/);
-});
-
-test("console: range resources assign each needing task its own value", () => {
+test("console: plans without needs are substituted at validation exactly as before", () => {
   const res = validateLeaderPlan(
     {
       approvedByUser: true,
-      resources: { port: "3001-3002" },
-      tasks: [
-        { id: "a", title: "A on {{resource:port}}", request: "Listen on {{resource:port}}", write_scope: ["src/a/**"], needs: ["port"] },
-        { id: "b", request: "Listen on {{resource:port}}", write_scope: ["src/b/**"], needs: ["port"] },
-        { id: "c", request: "Listen on {{resource:port}}", write_scope: ["src/c/**"], needs: ["port"] },
-      ],
+      resources: { sim: "SIM-1" },
+      tasks: [{ title: "On {{resource:sim}}", request: "Boot {{resource:sim}}", write_scope: ["src/a/**"] }],
     },
     "claude",
   );
-  assert.ok(res.ok, res.ok ? "" : res.error);
+  assert.ok(res.ok);
   if (!res.ok) return;
-  const [a, b, c] = res.plan.tasks;
-  assert.equal(a!.title, "A on 3001");
-  assert.match(a!.request, /^Listen on 3001\n/);
-  assert.match(a!.request, /Resources for this run[^\n]*: port=3001\n/);
-  assert.match(a!.request, / port-3001 -- <command>/);
-  assert.deepEqual(a!.resourceLocks, ["port-3001"]);
-  assert.match(b!.request, /^Listen on 3002\n/);
-  assert.deepEqual(b!.resourceLocks, ["port-3002"]);
-  // More tasks than values: values are reused, and the scheduler serializes the sharers
-  assert.match(c!.request, /^Listen on 3001\n/);
-  assert.deepEqual(c!.resourceLocks, ["port-3001"]);
-  assert.deepEqual(res.plan.resources, { port: "3001-3002" });
+  const t = res.plan.tasks[0]!;
+  assert.equal(t.title, "On SIM-1");
+  assert.match(t.request, /^Boot SIM-1\n\nResources for this run[^\n]*: sim=SIM-1\n[^\n]* sim-SIM-1 -- <command>/);
+  assert.equal(t.needs, undefined);
+  assert.equal(t.resources, undefined);
 });
 
-test("console: referencing a range without needing it is a validation error", () => {
-  const plan = (task: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+test("console: parseResourceRange expands A-B ranges of at most 64 values", () => {
+  assert.deepEqual(parseResourceRange("3001-3003"), ["3001", "3002", "3003"]);
+  assert.deepEqual(parseResourceRange("7-7"), ["7"]);
+  assert.equal(parseResourceRange("1-64")!.length, 64);
+  assert.deepEqual(parseResourceRange("-1-1"), ["-1", "0", "1"]);
+  assert.equal(parseResourceRange("SIM-1"), null);
+  assert.equal(parseResourceRange("3001"), null);
+  assert.throws(() => parseResourceRange("5-3"), /greater than end/);
+  assert.throws(() => parseResourceRange("1-65"), /at most 64/);
+});
+
+test("console: range syntax and range placeholders are validated", () => {
+  const plan = (resources: Record<string, string>, task: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
     validateLeaderPlan(
-      { approvedByUser: true, resources: { port: "3001-3004" }, ...extra, tasks: [{ request: "x", write_scope: ["src/a/**"], ...task }] },
+      { approvedByUser: true, resources, ...extra, tasks: [{ request: "x", write_scope: ["src/a/**"], ...task }] },
       "claude",
     );
-  const req = plan({ request: "Listen on {{resource:port}}" });
+  const tooBig = plan({ port: "1-100" }, {});
+  assert.equal(tooBig.ok, false);
+  if (!tooBig.ok) assert.match(tooBig.error, /Resource "port" value "1-100" is an invalid range: range has 100 values \(at most 64\)/);
+  const reversed = plan({ port: "9-3" }, {});
+  assert.equal(reversed.ok, false);
+  if (!reversed.ok) assert.match(reversed.error, /greater than end/);
+
+  const req = plan({ port: "3001-3004" }, { request: "Listen on {{resource:port}}" });
   assert.equal(req.ok, false);
   if (!req.ok) assert.match(req.error, /tasks\[0\]: Resource "port" is a range \(3001-3004\); a task must list it in "needs"/);
-
-  const title = plan({ title: "On {{resource:port}}" });
-  assert.equal(title.ok, false);
-
-  const planTitle = plan({ needs: ["port"] }, { title: "Ports {{resource:port}}" });
+  assert.equal(plan({ port: "3001-3004" }, { title: "On {{resource:port}}" }).ok, false);
+  const planTitle = plan({ port: "3001-3004" }, { needs: ["port"] }, { title: "Ports {{resource:port}}" });
   assert.equal(planTitle.ok, false);
   if (!planTitle.ok) assert.match(planTitle.error, /is a range/);
 
-  // Invalid range values are rejected when needed
-  const tooBig = validateLeaderPlan(
-    { approvedByUser: true, resources: { port: "1-100" }, tasks: [{ request: "x", write_scope: ["src/a/**"], needs: ["port"] }] },
-    "claude",
-  );
-  assert.equal(tooBig.ok, false);
-  if (!tooBig.ok) assert.match(tooBig.error, /invalid range: range has 100 values \(at most 64\)/);
+  // Listing it in needs makes the reference valid; the value is assigned at launch
+  const ok = plan({ port: "3001-3004" }, { request: "Listen on {{resource:port}}", needs: ["port"] });
+  assert.ok(ok.ok);
+  if (ok.ok) assert.equal(ok.plan.tasks[0]!.request, "Listen on {{resource:port}}");
 });
 
 test("console: buildLeaderPrompt lists needs among optional task fields", () => {
   const prompt = buildLeaderPrompt({ leader: "claude", workers: ["claude", "codex"], marker: "STAMPEDE_PLAN:" });
   assert.match(prompt, /Tasks may optionally include [^\n]*`needs` \(an array of plan resource names/);
-  assert.match(prompt, /"A-B" is a range/);
+  assert.match(prompt, /"A-B" is a range of at most 64 integers/);
 });

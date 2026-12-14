@@ -1,3 +1,5 @@
+import { parseResourceRange } from "../resources.js";
+
 export const RISKS = ["low", "medium", "high"] as const;
 export type Risk = (typeof RISKS)[number];
 
@@ -17,10 +19,12 @@ export interface TaskContract {
   effort?: "low" | "medium" | "high";
   fallback_harnesses?: string[];
   /**
-   * Exclusive resource lock keys (e.g. "simulator-ABC", "port-3002") this task holds while active.
-   * No two active tasks may share a key; a blocked task waits for the holder to finish.
+   * Names of plan resources this task uses exclusively. Its title/objective keep their
+   * {{resource:NAME}} placeholders until launch, when a free value is assigned per need.
    */
-  resource_locks?: string[];
+  needs?: string[];
+  /** The plan's declared resources (name -> value or "A-B" range); set for tasks with needs. */
+  resources?: Record<string, string>;
 }
 
 const STRING_FIELDS = ["id", "title", "objective", "preferred_harness"] as const;
@@ -80,7 +84,27 @@ export function validate(input: unknown): string[] {
     if (c.model !== undefined && (typeof c.model !== "string" || (c.model.trim() !== "" && !/^[A-Za-z0-9._:\/-]{1,80}$/.test(c.model.trim())))) err("field 'model' must be a valid model name");
     if (c.effort !== undefined && !["low", "medium", "high"].includes(String(c.effort))) err("field 'effort' must be low, medium, or high");
     if (c.fallback_harnesses !== undefined && (!Array.isArray(c.fallback_harnesses) || c.fallback_harnesses.some((h) => typeof h !== "string" || !h.trim()))) err("field 'fallback_harnesses' must be an array of harness names");
-    if (c.resource_locks !== undefined && (!Array.isArray(c.resource_locks) || c.resource_locks.some((k) => typeof k !== "string" || !k.trim()))) err("field 'resource_locks' must be an array of non-empty strings");
+    if (c.resources !== undefined) {
+      if (!c.resources || typeof c.resources !== "object" || Array.isArray(c.resources)) {
+        err("field 'resources' must be an object mapping names to string values");
+      } else {
+        for (const [name, v] of Object.entries(c.resources as Record<string, unknown>)) {
+          if (typeof v !== "string" || v === "") { err(`resource '${name}' must be a non-empty string`); continue; }
+          try { parseResourceRange(v); } catch (e) { err(`resource '${name}' value '${v}' is an invalid range: ${(e as Error).message}`); }
+        }
+      }
+    }
+    if (c.needs !== undefined) {
+      if (!Array.isArray(c.needs) || c.needs.some((n) => typeof n !== "string" || !n)) {
+        err("field 'needs' must be an array of resource names");
+      } else {
+        if (new Set(c.needs).size !== c.needs.length) err("field 'needs' must not repeat a resource");
+        const declared = c.resources && typeof c.resources === "object" ? (c.resources as Record<string, unknown>) : {};
+        for (const n of c.needs as string[]) {
+          if (!Object.prototype.hasOwnProperty.call(declared, n)) err(`needs names unknown resource '${n}'`);
+        }
+      }
+    }
     if (Array.isArray(c.write_scope)) {
       if (c.write_scope.length === 0) err("write_scope must not be empty");
       for (const g of c.write_scope) {

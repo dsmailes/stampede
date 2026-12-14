@@ -3,6 +3,7 @@ import type { TaskContract } from "./storage/contract.js";
 import type { Store, TaskState } from "./storage/store.js";
 import type { HarnessCapabilities } from "./adapters/harnesses.js";
 import { computeReadySet } from "./task-graph.js";
+import { resolveContractResources } from "./resources.js";
 
 export const DEFAULT_MAX_CONCURRENCY = 2;
 
@@ -185,19 +186,12 @@ export function scheduleReady(store: Store, opts: SchedulerOptions = {}): Schedu
     activeByHarness.set(h, (activeByHarness.get(h) ?? 0) + 1);
   }
 
-  // Exclusive resource locks held by active tasks. A ready task that needs a held lock
-  // simply waits (stays 'ready') until the holder leaves the active states.
-  const heldLocks = new Set<string>();
-  for (const r of active) for (const k of r.contract.resource_locks ?? []) heldLocks.add(k);
-
   const ready = computeReadySet(all);
   const scheduled: ScheduledLease[] = [];
 
   for (const rec of ready) {
     if (remainingSlots <= 0) break;
     const c = rec.contract;
-    const locks = c.resource_locks ?? [];
-    if (locks.some((k) => heldLocks.has(k))) continue;
     const harness = chooseHarness(store, c, activeByHarness, nowMs, opts);
     if (!harness) continue;
 
@@ -208,7 +202,9 @@ export function scheduleReady(store: Store, opts: SchedulerOptions = {}): Schedu
     const leaseToken = idGen();
     const leaseExpiresAt = nowMs + leaseMs;
 
-    const won = store.claimLease(c.id, {
+    // For a task with needs, the store assigns a free value per need in the same transaction.
+    // No free value: the task stays 'ready' (a plain wait) and is retried when a holder finishes.
+    const { won } = store.claimLeaseWithResources(c.id, {
       workerId,
       branch,
       leaseToken,
@@ -217,11 +213,13 @@ export function scheduleReady(store: Store, opts: SchedulerOptions = {}): Schedu
     if (!won) continue;
 
     remainingSlots--;
-    for (const k of locks) heldLocks.add(k);
     activeByHarness.set(harness, (activeByHarness.get(harness) ?? 0) + 1);
     scheduled.push({
       taskId: c.id,
-      contract: c.preferred_harness === harness ? c : { ...c, preferred_harness: harness },
+      contract: resolveContractResources(
+        c.preferred_harness === harness ? c : { ...c, preferred_harness: harness },
+        (c.needs ?? []).length > 0 ? store.getTask(c.id)?.assigned_resources : undefined,
+      ),
       harness,
       workerId,
       branch,

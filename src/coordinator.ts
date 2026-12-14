@@ -11,6 +11,7 @@ import { validateDag, topologicalOrder, unsatisfiedDeps } from "./task-graph.js"
 import { scheduleReady, DEFAULT_MAX_CONCURRENCY, type ScheduledLease, type SchedulerOptions } from "./scheduler.js";
 import { detectRateLimitSignal, computeBackoffCooldownMs, normalizeHarnessKind } from "./adapters/harnesses.js";
 import { modelArgsFor } from "./adapters/model-args.js";
+import { resolveContractResources } from "./resources.js";
 
 export const SHARED_RULES = [
   "You are a worker in an isolated git worktree on your own branch.",
@@ -34,8 +35,10 @@ export interface PlanInput {
   model?: string;
   effort?: TaskContract["effort"];
   fallback?: string[];
-  /** Exclusive resource lock keys (name-value) held while the task is active. */
-  resourceLocks?: string[];
+  /** Plan resource names used exclusively; values are assigned when the task is scheduled. */
+  needs?: string[];
+  /** The plan's declared resources (required with needs). */
+  resources?: Record<string, string>;
 }
 
 function isTaskContract(x: PlanInput | TaskContract): x is TaskContract {
@@ -63,7 +66,7 @@ export function buildContract(p: PlanInput, harness: string): TaskContract {
     risk: p.risk ?? "low",
     ...(p.model !== undefined ? { model: p.model.trim() } : {}),
     ...(p.effort !== undefined ? { effort: p.effort } : {}),
-    ...(p.resourceLocks !== undefined && p.resourceLocks.length > 0 ? { resource_locks: [...new Set(p.resourceLocks)] } : {}),
+    ...(p.needs !== undefined && p.needs.length > 0 ? { needs: [...p.needs], resources: { ...(p.resources ?? {}) } } : {}),
     ...(p.fallback !== undefined ? { fallback_harnesses: [...new Set(p.fallback.map(normalizeHarnessKind))].filter((h) => h !== normalizeHarnessKind(p.harness ?? harness)) } : {}),
   };
   return contract;
@@ -201,7 +204,7 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
   }
 
   const stored = preLeased ? preLeased.contract : rec.contract;
-  const c = stored;
+  let c = stored;
   const harness = preLeased ? preLeased.harness : c.preferred_harness;
   const result = (r: Omit<RunResult, "taskId">): RunResult => ({ taskId, harness, ...r });
 
@@ -220,13 +223,19 @@ export async function runTask(d: Deps, taskId: string, o: RunOptions): Promise<R
   const workerId = preLeased ? preLeased.workerId : `st-${c.id}-${suffix}`.slice(0, 60);
 
   if (!preLeased) {
-    const won = store.claimLease(taskId, {
+    const leaseInfo = {
       workerId, leaseToken: randomUUID(), branch,
       leaseExpiresAt: Date.now() + (o.leaseMs ?? 3_600_000),
-    });
-    if (!won) {
+    };
+    const claim = (c.needs ?? []).length > 0
+      ? store.claimLeaseWithResources(taskId, leaseInfo)
+      : { won: store.claimLease(taskId, leaseInfo), waitingFor: undefined };
+    if (!claim.won) {
+      // A resource wait leaves the task 'ready'; it is not a failure.
+      if (claim.waitingFor) throw new Error(`task '${taskId}' is waiting for resource ${claim.waitingFor}`);
       throw new Error(`lost lease race for '${taskId}'`);
     }
+    c = resolveContractResources(c, store.getTask(taskId)?.assigned_resources);
   }
 
   let wt: Awaited<ReturnType<HerdrAdapter["createWorktree"]>>;
@@ -610,7 +619,7 @@ export function statusView(store: Store, taskId?: string): StatusView {
     const { dagStatus, blockers } = computeDagStatus(r, byId);
     return {
       id: r.contract.id,
-      title: r.contract.title,
+      title: resolveContractResources(r.contract, r.assigned_resources).title,
       state: r.state,
       dag_status: dagStatus,
       harness: r.contract.preferred_harness,

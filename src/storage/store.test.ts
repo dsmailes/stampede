@@ -81,7 +81,7 @@ test("v2 database migrates task rows to the current schema", () => {
     assert.equal(rec.contract.objective, "keep me");
     assert.equal(rec.state, "ready");
     const cols = store["db"].prepare("PRAGMA table_info(tasks)").all() as { name: string }[];
-    assert.ok(["model", "effort", "fallback_harnesses", "resource_locks"].every((name) => cols.some((c) => c.name === name)));
+    assert.ok(["model", "effort", "fallback_harnesses", "needs", "resources", "assigned_resources", "resource_locks"].every((name) => cols.some((c) => c.name === name)));
     assert.equal((store["db"].prepare("PRAGMA user_version").get() as { user_version: number }).user_version, SCHEMA_VERSION);
     store.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -89,8 +89,8 @@ test("v2 database migrates task rows to the current schema", () => {
 
 test("task model fields round trip", () => {
   const store = new Store(":memory:");
-  store.insertTask({ ...contract(), model: "gpt-5", effort: "high", fallback_harnesses: ["agy", "claude"], resource_locks: ["port-3001"] });
-  assert.deepEqual(store.getTask("t1")!.contract, { ...contract(), model: "gpt-5", effort: "high", fallback_harnesses: ["agy", "claude"], resource_locks: ["port-3001"] });
+  store.insertTask({ ...contract(), model: "gpt-5", effort: "high", fallback_harnesses: ["agy", "claude"], needs: ["port"], resources: { port: "3001-3002" } });
+  assert.deepEqual(store.getTask("t1")!.contract, { ...contract(), model: "gpt-5", effort: "high", fallback_harnesses: ["agy", "claude"], needs: ["port"], resources: { port: "3001-3002" } });
   store.close();
 });
 

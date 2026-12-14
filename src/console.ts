@@ -15,6 +15,7 @@ import { createGitAdapter, type GitAdapter } from "./adapters/git.js";
 import { HERDR_HARNESS_KINDS, normalizeHarnessKind } from "./adapters/harnesses.js";
 import { isValidModelName } from "./adapters/model-args.js";
 import { Store } from "./storage/store.js";
+import { isRangeShaped, parseResourceRange, resourceRequestLines, substituteResources } from "./resources.js";
 import {
   initProject,
   planTasks,
@@ -284,104 +285,14 @@ export type LeaderPlanCheck =
   | { ok: true; plan: ValidatedLeaderPlan }
   | { ok: false; error: string };
 
-export function resourceLockName(name: string, value: string): string {
-  const raw = `${name}-${value}`;
-  return raw.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 100);
-}
-
-export const MAX_RESOURCE_RANGE_VALUES = 64;
-
-/**
- * Parse a resource range value "A-B" (non-negative integers, A <= B, at most 64 values).
- * Returns null when the value is not range-shaped (a plain value), or an error string when
- * it is range-shaped but invalid.
- */
-export function parseResourceRange(value: string): { start: number; end: number } | { error: string } | null {
-  const m = /^(\d+)-(\d+)$/.exec(value);
-  if (!m) return null;
-  const start = Number(m[1]);
-  const end = Number(m[2]);
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return { error: "range bounds are too large" };
-  if (start > end) return { error: `range start ${start} is greater than end ${end}` };
-  if (end - start + 1 > MAX_RESOURCE_RANGE_VALUES) {
-    return { error: `range has ${end - start + 1} values (at most ${MAX_RESOURCE_RANGE_VALUES})` };
-  }
-  return { start, end };
-}
-
-function isValidRange(value: string): boolean {
-  const r = parseResourceRange(value);
-  return r !== null && !("error" in r);
-}
-
-/**
- * Replace {{resource:NAME}} placeholders with values from `resources`. When `rangeNames` is given,
- * a placeholder naming one of them throws: a range is only usable by a task that lists it in "needs"
- * (and then `resources` carries that task's assigned value instead of the range).
- */
-export function substituteResources(
-  text: string,
-  resources: Record<string, string> = {},
-  rangeNames: ReadonlySet<string> = new Set(),
-): string {
-  return text.replace(/\{\{resource:([^}]+)\}\}/g, (_match, name) => {
-    const key = name.trim();
-    if (rangeNames.has(key)) {
-      throw new Error(
-        `Resource "${key}" is a range (${resources[key] ?? "A-B"}); a task must list it in "needs" to reference {{resource:${key}}}.`,
-      );
-    }
-    if (Object.prototype.hasOwnProperty.call(resources, key)) {
-      return resources[key]!;
-    }
-    const known = Object.keys(resources);
-    const knownList = known.length > 0 ? known.join(", ") : "none";
-    throw new Error(`Unknown resource "${key}" in placeholder. Known resources: ${knownList}.`);
-  });
-}
-
-export function defaultLeaseScriptPath(): string {
-  return fileURLToPath(new URL("../herdr-app/mods/stampede/bin/stampede-lease", import.meta.url));
-}
-
-export function defaultLeaseRoot(): string {
-  return process.env.STAMPEDE_LEASE_ROOT || "~/.herdr/leases";
-}
-
-function determineLockName(
-  requestRaw: string,
-  titleRaw: string | undefined,
-  resources: Record<string, string>,
-  needs: readonly string[] = [],
-): string {
-  if (needs.length === 1) {
-    const name = needs[0]!;
-    return resourceLockName(name, resources[name]!);
-  }
-  const matches = new Set<string>();
-  const re = /\{\{resource:([^}]+)\}\}/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(requestRaw)) !== null) {
-    const k = m[1]!.trim();
-    if (Object.prototype.hasOwnProperty.call(resources, k)) matches.add(k);
-  }
-  if (titleRaw) {
-    while ((m = re.exec(titleRaw)) !== null) {
-      const k = m[1]!.trim();
-      if (Object.prototype.hasOwnProperty.call(resources, k)) matches.add(k);
-    }
-  }
-
-  if (matches.size === 1) {
-    const name = [...matches][0]!;
-    return resourceLockName(name, resources[name]!);
-  }
-  const entries = Object.entries(resources);
-  if (entries.length === 1) {
-    return resourceLockName(entries[0]![0], entries[0]![1]);
-  }
-  return "<lockName>";
-}
+export {
+  resourceLockName,
+  parseResourceRange,
+  substituteResources,
+  defaultLeaseScriptPath,
+  defaultLeaseRoot,
+  MAX_RESOURCE_RANGE_VALUES,
+} from "./resources.js";
 
 export function validateLeaderPlan(payload: unknown, defaultHarness: string): LeaderPlanCheck {
   if (!payload || typeof payload !== "object") {
@@ -419,16 +330,20 @@ export function validateLeaderPlan(payload: unknown, defaultHarness: string): Le
       if (val.includes("\\")) {
         return { ok: false, error: `Resource "${name}" value must not contain backslashes.` };
       }
+      try {
+        parseResourceRange(val);
+      } catch (err) {
+        return { ok: false, error: `Resource "${name}" value "${val}" is an invalid range: ${(err as Error).message}.` };
+      }
       resMap[name] = val;
     }
     validatedResources = resMap;
   }
 
-  // Valid range resources ("A-B"); each task that needs one is assigned its own value in turn.
+  // Range resources ("A-B"): only usable by tasks that list them in "needs".
   const rangeNames = new Set(
-    Object.entries(validatedResources ?? {}).filter(([, v]) => isValidRange(v)).map(([k]) => k),
+    Object.entries(validatedResources ?? {}).filter(([, v]) => isRangeShaped(v)).map(([k]) => k),
   );
-  const rangeCursor = new Map<string, number>();
 
   const seenIds = new Set<string>();
   const tasks: PlanInput[] = [];
@@ -498,47 +413,28 @@ export function validateLeaderPlan(payload: unknown, defaultHarness: string): Le
             error: `tasks[${i}].needs names unknown resource "${name}". Known resources: ${known.length > 0 ? known.join(", ") : "none"}.`,
           };
         }
-        const range = parseResourceRange(validatedResources[name]!);
-        if (range && "error" in range) {
-          return { ok: false, error: `Resource "${name}" value "${validatedResources[name]}" is an invalid range: ${range.error}.` };
-        }
         needs.push(name);
       }
     }
 
-    // This task's view of the resources: each needed range resolves to the value assigned to this task.
-    const taskResources: Record<string, string> | undefined = validatedResources ? { ...validatedResources } : undefined;
-    for (const name of needs ?? []) {
-      const range = parseResourceRange(validatedResources![name]!);
-      if (range && !("error" in range)) {
-        const idx = rangeCursor.get(name) ?? 0;
-        rangeCursor.set(name, idx + 1);
-        taskResources![name] = String(range.start + (idx % (range.end - range.start + 1)));
-      }
-    }
     const unneededRanges = new Set([...rangeNames].filter((n) => !(needs ?? []).includes(n)));
+    const hasNeeds = (needs ?? []).length > 0;
 
+    // Check every placeholder now. A task with needs keeps its placeholders until it is scheduled,
+    // when each need gets a free value (see Store.claimLeaseWithResources / resolveContractResources).
     try {
-      if (title) {
-        title = substituteResources(title, taskResources, unneededRanges);
+      const resolvedTitle = title ? substituteResources(title, validatedResources, unneededRanges) : title;
+      const resolvedRequest = substituteResources(request, validatedResources, unneededRanges);
+      if (!hasNeeds) {
+        title = resolvedTitle;
+        request = resolvedRequest;
       }
-      request = substituteResources(request, taskResources, unneededRanges);
     } catch (err) {
       return { ok: false, error: `tasks[${i}]: ${(err as Error).message}` };
     }
 
-    const resourceLocks = (needs ?? []).map((n) => resourceLockName(n, taskResources![n]!));
-
-    if (taskResources && Object.keys(taskResources).length > 0) {
-      const resList = Object.entries(taskResources)
-        .map(([k, v]) => `${k}=${v}`)
-        .join(", ");
-      const leaseScript = defaultLeaseScriptPath();
-      const root = defaultLeaseRoot();
-      const lockName = determineLockName(rawRequest, rawTitle, taskResources, needs);
-      const line1 = `Resources for this run (use only these; never another run's or project's): ${resList}`;
-      const line2 = `Run every command that uses one under its host-wide lock: sh ${leaseScript} --root ${root} ${lockName} -- <command>. Sandboxed harnesses need write access to ${root}.`;
-      request = `${request.trim()}\n\n${line1}\n${line2}`;
+    if (!hasNeeds && validatedResources && Object.keys(validatedResources).length > 0) {
+      request = `${request.trim()}\n\n${resourceRequestLines(validatedResources, rawRequest, rawTitle)}`;
     }
 
     let ticket: string | undefined;
@@ -586,7 +482,7 @@ export function validateLeaderPlan(payload: unknown, defaultHarness: string): Le
       model,
       effort: effort as PlanInput["effort"],
       fallback,
-      ...(resourceLocks.length > 0 ? { resourceLocks } : {}),
+      ...(hasNeeds ? { needs, resources: validatedResources } : {}),
     });
   }
 
@@ -637,7 +533,7 @@ export function buildLeaderPrompt(opts: { leader: string; workers: string[]; mar
     `Follow these rules carefully:`,
     `1. Greet the user briefly and ask what they want to build, refactor, or fix (or clarify their request if they already stated it).`,
     `2. Inspect the repository in read-only mode as needed. Do NOT edit files directly from this Leader tab — workers will execute in isolated git worktrees. If the repository documents exclusive resources (simulators, emulators, devices, ports, test databases), list the ones this plan uses in a plan-level "resources" object and refer to them in requests as {{resource:NAME}}; never choose one just because it is free or running.`,
-    `3. Propose a clear parallel task breakdown where independent tasks have **disjoint \`write_scope\` globs** (no two parallel tasks may touch the same file) and assign each task a \`preferred_harness\` from [${workerList}]. Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment. Tasks may optionally include \`model\` (for example claude: \"sonnet\", codex: \"gpt-5-codex\"), codex \`effort\` (low|medium|high), ordered \`fallback\` harness names, and \`needs\` (an array of plan resource names the task uses exclusively; tasks needing the same resource never run at the same time, and a resource value "A-B" is a range of integers from which each task needing it gets its own value). Tasks may set "ticket" (a card or issue reference, e.g. "fizzy:187" or a URL); if the repository documents an issue tracker, give each task its ticket and update the tracker when a round is dispatched and when it is merged.`,
+    `3. Propose a clear parallel task breakdown where independent tasks have **disjoint \`write_scope\` globs** (no two parallel tasks may touch the same file) and assign each task a \`preferred_harness\` from [${workerList}]. Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment. Tasks may optionally include \`model\` (for example claude: \"sonnet\", codex: \"gpt-5-codex\"), codex \`effort\` (low|medium|high), ordered \`fallback\` harness names, and \`needs\` (an array of plan resource names the task uses exclusively; tasks needing the same resource value never run at the same time; a resource value "A-B" is a range of at most 64 integers, and each task needing it gets a free value from it when it starts; list a range in needs to use {{resource:NAME}} for it). Tasks may set "ticket" (a card or issue reference, e.g. "fizzy:187" or a URL); if the repository documents an issue tracker, give each task its ticket and update the tracker when a round is dispatched and when it is merged.`,
     `4. Ask the user to confirm or adjust the plan. Do NOT emit the final marker until the user explicitly approves the plan.`,
     `Never use the reserved planId "EXAMPLE" in a real plan.`,
     `5. Once the user approves, output the handoff marker at the very end of your message on a single line with valid JSON (include a unique planId like "round-1"):`,
