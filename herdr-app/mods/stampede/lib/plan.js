@@ -458,7 +458,10 @@ export function canonicalPlanId(plan) {
     const req = (t.request || t.description || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
     const harness = (t.preferred_harness || t.harness || "").trim();
     const model = (t.model || "").trim();
-    return `${id}:${scope}:${harness}:${model}:${req}`;
+    const signature = `${id}:${scope}:${harness}:${model}:${req}`;
+    if (!Array.isArray(t.needs) || !t.needs.length) return signature;
+    const resources = t.needs.filter((name) => typeof name === "string").sort().map((name) => [name, plan.resources?.[name]]);
+    return `${signature}:${JSON.stringify(resources)}`;
   }).join("||");
 }
 
@@ -480,7 +483,7 @@ export function buildLeaderPrompt(leaderKey, workerKeys, marker, userGoal) {
     `You are the Stampede Leader (${leaderKey}) coordinating parallel workers in Herdr.`,
     `Available worker harnesses: ${wList}.`, ``, `Steps:`,
     `1. Inspect repo read-only (no edits in this tab).`,
-    `2. Propose a parallel breakdown: independent tasks get disjoint write_scope globs and a preferred_harness from [${wList}]. Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment. Optional: "model" (e.g. ${modelExamples}), "effort" (codex: low|medium|high), "fallback" (ordered alternative harnesses), "ticket". If the repository documents exclusive resources (simulators, emulators, devices, ports, test databases), list the ones this plan uses in a plan-level "resources" object and refer to them in requests as {{resource:NAME}}; never choose one just because it is free or running. Tasks may set "ticket" (a card or issue reference, e.g. "fizzy:187" or a URL); if the repository documents an issue tracker, give each task its ticket and update the tracker when a round is dispatched and when it is merged.`,
+    `2. Propose a parallel breakdown: independent tasks get disjoint write_scope globs and a preferred_harness from [${wList}]. Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment. Optional: "model" (e.g. ${modelExamples}), "effort" (codex: low|medium|high), "fallback" (ordered alternative harnesses), "ticket", "needs" (array of unique plan resource names, including any range references). If the repository documents exclusive resources (simulators, emulators, devices, ports, test databases), list the ones this plan uses in a plan-level "resources" object and refer to them in requests as {{resource:NAME}}; never choose one just because it is free or running. Tasks may set "ticket" (a card or issue reference, e.g. "fizzy:187" or a URL); if the repository documents an issue tracker, give each task its ticket and update the tracker when a round is dispatched and when it is merged.`,
     `3. Ask user to confirm or adjust; do NOT emit marker until explicitly approved.`,
     `4. Once approved, write plan JSON to .stampede/plan-<planId>.json and print marker with that short repo-relative path as the last line of your reply, then stop: ${marker} @.stampede/plan-<planId>.json. Keep in repo or ~/.herdr. Inline fits ~40 lines, no backslashes.`,
     `Plans may set "isolation" ("tabs"|"worktrees") and "repo" (absolute path of the git repository the workers should work in); it is required when your folder is not a git repository. Worktrees branch from the checked-out branch (or plan "base"), so workers cannot see uncommitted work.`,
@@ -517,6 +520,19 @@ export function harnessBalanceNote({ tasks, workers } = {}) {
 export const RESOURCE_NAME_RE = /^[A-Za-z][A-Za-z0-9_-]{0,39}$/;
 export const MAX_RESOURCE_VALUE_LENGTH = 200;
 const RESOURCE_PLACEHOLDER_RE = /\{\{resource:([^{}]*)\}\}/g;
+const RESOURCE_RANGE_RE = /^(-?\d+)-(-?\d+)$/;
+
+/** Expand an inclusive integer range to strings, or return null for a scalar. */
+export function parseResourceRange(value) {
+  if (typeof value !== "string") return null;
+  const match = RESOURCE_RANGE_RE.exec(value);
+  if (!match) return null;
+  const start = BigInt(match[1]);
+  const end = BigInt(match[2]);
+  if (start > end) throw new Error("range start must be at most its end.");
+  if (end - start >= 64n) throw new Error("range must contain at most 64 values.");
+  return Array.from({ length: Number(end - start + 1n) }, (_, i) => String(start + BigInt(i)));
+}
 
 /**
  * The plan-level "resources" field: { ok: true, resources } (undefined when absent or empty) or
@@ -532,6 +548,11 @@ export function normalizePlanResources(value) {
       return { ok: false, error: `resources.${name} must be a string of 1-${MAX_RESOURCE_VALUE_LENGTH} characters.` };
     }
     if (/[\r\n\\]/.test(v)) return { ok: false, error: `resources.${name} must not contain a newline or backslash.` };
+    try {
+      parseResourceRange(v);
+    } catch (error) {
+      return { ok: false, error: `resources.${name} ${error.message}` };
+    }
     resources[name] = v;
   }
   return { ok: true, resources: Object.keys(resources).length ? resources : undefined };
@@ -543,14 +564,67 @@ export function resourceLockName(name, value) {
 }
 
 /** Replaces each {{resource:NAME}} in text with its value; throws on an unknown NAME, listing the known ones. */
-export function substituteResources(text, resources) {
+export function substituteResources(text, resources, resolve = (_name, value) => value) {
   if (typeof text !== "string") return text;
   const known = resources && typeof resources === "object" ? resources : {};
   return text.replace(RESOURCE_PLACEHOLDER_RE, (_m, name) => {
-    if (Object.hasOwn(known, name)) return known[name];
+    if (Object.hasOwn(known, name)) return resolve(name, known[name]);
     const names = Object.keys(known);
     throw new Error(`unknown resource "${name}" in {{resource:${name}}}; known: ${names.length ? names.join(", ") : "none (add a plan-level \"resources\" object)"}.`);
   });
+}
+
+/** Validate task resource names and references. Tasks with needs are resolved after reservation. */
+export function normalizeTaskResources(task, resources, index) {
+  const prefix = `tasks[${index}]`;
+  const known = resources ?? {};
+  const needs = new Set();
+  if (task.needs !== undefined) {
+    if (!Array.isArray(task.needs)) throw new Error(`${prefix}.needs must be an array of unique resource names.`);
+    for (const name of task.needs) {
+      if (typeof name !== "string") throw new Error(`${prefix}.needs must contain only strings.`);
+      if (!Object.hasOwn(known, name)) throw new Error(`${prefix}.needs names unknown resource "${name}".`);
+      if (needs.has(name)) throw new Error(`${prefix}.needs repeats resource "${name}".`);
+      needs.add(name);
+    }
+  }
+  const normalized = { ...task, ...(task.needs !== undefined ? { needs: [...needs] } : {}) };
+  for (const key of ["title", "request"]) {
+    if (typeof task[key] !== "string") continue;
+    try {
+      const resolved = substituteResources(task[key], known, (name, value) => {
+        if (!needs.has(name) && RESOURCE_RANGE_RE.test(value)) {
+          throw new Error(`range resource "${name}" must be listed in needs to use {{resource:${name}}}.`);
+        }
+        return value;
+      });
+      if (!needs.size) normalized[key] = resolved;
+    } catch (error) {
+      throw new Error(`${prefix}.${key}: ${error.message}`);
+    }
+  }
+  return normalized;
+}
+
+export function scalarResources(resources) {
+  return Object.fromEntries(Object.entries(resources ?? {}).filter(([, value]) => !RESOURCE_RANGE_RE.test(value)));
+}
+
+/** Select a free value for every need. A held need leaves all resources unreserved. */
+export function assignTaskResources(needs, resources, held) {
+  const assigned = scalarResources(resources);
+  for (const name of needs) {
+    const declared = resources[name];
+    const choices = parseResourceRange(declared) ?? [declared];
+    const value = choices.find((choice) => !held.has(choice));
+    if (value === undefined) return { waitingFor: `${name}=${declared}` };
+    assigned[name] = value;
+  }
+  return { resources: assigned };
+}
+
+export function taskResourceValues(task) {
+  return (task.needs ?? []).map((name) => task.resources?.[name]).filter((value) => value !== undefined);
 }
 
 /** "name=value, …" for prompts and the dashboard; "" when there are none. */
@@ -588,17 +662,17 @@ export function resourcePromptLines(lease) {
 }
 
 /**
- * Live runs in other spaces that hold the same lock name as one of this run's resources (warn only):
+ * Live runs in other spaces that declare the same scalar lock as this run (warn only):
  * [{ name, value, otherRunId, otherSpaceId }].
  */
 export function resourceConflicts({ run, runs } = {}) {
-  const mine = Object.entries(run?.resources ?? {});
+  const mine = Object.entries(scalarResources(run?.resources));
   if (!mine.length || !Array.isArray(runs)) return [];
   const out = [];
   for (const other of runs) {
     if (!other || other.id === run.id || (other.phase !== "planning" && other.phase !== "running")) continue;
     if (run.spaceId != null && other.spaceId === run.spaceId) continue;
-    const theirs = new Set(Object.entries(other.resources ?? {}).map(([n, v]) => resourceLockName(n, v)));
+    const theirs = new Set(Object.entries(scalarResources(other.resources)).map(([n, v]) => resourceLockName(n, v)));
     for (const [name, value] of mine) {
       if (theirs.has(resourceLockName(name, value))) out.push({ name, value, otherRunId: other.id, otherSpaceId: other.spaceId ?? null });
     }
@@ -724,6 +798,7 @@ export function normalizeTask(raw, defaultHarness = "claude", index = 0) {
     ...(effort !== undefined ? { effort } : {}),
     ...(fallback !== undefined ? { fallback } : {}),
     ...(ticket !== undefined ? { ticket } : {}),
+    ...(raw.needs !== undefined ? { needs: raw.needs } : {}),
     ...(Array.isArray(raw.depends_on) ? { depends_on: raw.depends_on } : (Array.isArray(raw.dependsOn) ? { depends_on: raw.dependsOn } : {})),
     ...(Array.isArray(raw.validation_commands) ? { validation_commands: raw.validation_commands } : (Array.isArray(raw.validationCommands) ? { validation_commands: raw.validationCommands } : {})),
   };
@@ -805,11 +880,9 @@ export function validatePlan(payload, defaultHarness = "claude") {
   if (!resourceCheck.ok) return { ok: false, error: resourceCheck.error };
   for (let i = 0; i < tasks.length; i++) {
     try {
-      for (const key of ["title", "request"]) {
-        if (typeof tasks[i][key] === "string") tasks[i][key] = substituteResources(tasks[i][key], resourceCheck.resources);
-      }
+      tasks[i] = normalizeTaskResources(tasks[i], resourceCheck.resources, i);
     } catch (err) {
-      return { ok: false, error: `tasks[${i}]: ${err.message}` };
+      return { ok: false, error: err.message };
     }
   }
 

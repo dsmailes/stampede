@@ -61,6 +61,12 @@ import {
   resourceConflicts,
   resourceLockName,
   formatResources,
+  normalizePlanResources,
+  normalizeTaskResources,
+  scalarResources,
+  assignTaskResources,
+  taskResourceValues,
+  substituteResources,
 } from "./lib/plan.js";
 import { resolveWorkerRepo, isHomeFolder } from "./lib/worker-folder.js";
 import {
@@ -1064,12 +1070,11 @@ export default class StampedeMod extends View {
     return resolveLeaderTerminal(r, this.leaderContext());
   }
 
-  /**
-   * Whether a task's worker is really running: its terminal still exists and its agent reports
-   * "working" (the terminal's own status when no agent is listed). A gone terminal never counts.
-   */
+  /** Whether a task must carry forward, including queued tasks and workers holding resources. */
   isTaskRunning(r, task) {
-    if (!task || task.launchError) return false;
+    if (!task) return false;
+    if (task.resourceQueue || (task.needs?.length && this.holdsTaskResources(r, task))) return true;
+    if (task.launchError) return false;
     if (this.launchPending(r, task)) return true;
     const live = this.findWorkerLiveStatus(r, task);
     if (!live?.terminal || live.status !== "working") return false;
@@ -1138,6 +1143,7 @@ export default class StampedeMod extends View {
     }
     for (const r of runs) {
       try {
+        this.resumeResourceQueue(r, cx);
         this.pollRun(r, cx);
       } catch (e) {
         warn(`poll of run ${r?.id} failed:`, String(e));
@@ -1458,6 +1464,19 @@ export default class StampedeMod extends View {
     const dispatchedIds = Array.isArray(r.dispatchedPlanIds) ? r.dispatchedPlanIds : [];
     // Dispatched before this marker was remembered: remember it now so later polls skip the read.
     if (dispatchedIds.includes(planId)) return { status: "dispatched", planId, settled: true, rememberMarkers: markerIds };
+    const resourceCheck = normalizePlanResources(plan.resources);
+    try {
+      if (!resourceCheck.ok) throw new Error(resourceCheck.error);
+      const tasks = plan.tasks.map((task, index) => normalizeTaskResources(
+        { ...task, request: task.request || task.description }, resourceCheck.resources, index,
+      ));
+      plan = { ...plan, resources: resourceCheck.resources, tasks };
+    } catch (error) {
+      return {
+        status: found.status,
+        issue: { title: "Stampede plan not dispatched", message: `Plan found but not dispatched: ${error.message}`, detail: source, key: markerKey(`${planId}:resources:${error.message}`), notify: true },
+      };
+    }
     return { status: found.status, plan, planId, markerIds, ...(planHash ? { planHash, planRef } : {}) };
   }
 
@@ -1575,11 +1594,12 @@ export default class StampedeMod extends View {
     return { resources, script: leaseScriptPath(userHome), root: resolveLeaseRoot({ envRoot, setupRoot, userHome }) };
   }
 
-  /** The stored lease for a task's prompt (relaunch and failover reuse the run's resources). */
+  /** The stored lease for a task's prompt, including its assignment on a relaunch or failover. */
   leaseOfRun(r, task = null) {
     const resources = task?.resources ?? r?.resources;
-    if (!resources || !r?.leaseScript || !r?.leaseRoot) return null;
-    return { resources, script: r.leaseScript, root: r.leaseRoot };
+    const script = task?.leaseScript ?? r?.leaseScript;
+    const root = task?.leaseRoot ?? r?.leaseRoot;
+    return resources && script && root ? { resources, script, root } : null;
   }
 
   async checkDispatchDisk(runId, planId, repo, machine, cx) {
@@ -1677,8 +1697,13 @@ export default class StampedeMod extends View {
           return;
         }
       }
-      // The plan's resources (already substituted into requests) and their lock; stored on the run for relaunch and failover.
+      // Keep the resource declarations and lease location for tasks that start later.
       const lease = await this.leaseFor(plan.resources, current.machine, cx);
+      let baseBranch = plan.base;
+      if (!baseBranch) {
+        const baseRes = await gitExec(place.repo ?? current.repo, ["rev-parse", "--abbrev-ref", "HEAD"], current.machine);
+        baseBranch = baseRes.ok && baseRes.out ? baseRes.out : "HEAD";
+      }
       // Re-read after the git checks; the record may have moved on.
       const latestBefore = getRun(store, runId);
       if (!latestBefore || !isLivePhase(latestBefore.phase)) return;
@@ -1686,7 +1711,9 @@ export default class StampedeMod extends View {
       const latestIds = Array.isArray(latestBefore.dispatchedPlanIds) ? latestBefore.dispatchedPlanIds : [];
       if (latestIds.includes(planId)) return;
       const current2 = place.source === "plan" ? { ...latestBefore, repo: place.repo, repoName: place.repoName } : latestBefore;
-      return await this.dispatchResolved(runId, current2, plan, planId, latestIds, cx, markerIds, lease, worktreeRoot);
+      const lateHold = this.dispatchHoldFor(current2, plan);
+      if (lateHold) return this.recordSkip(runId, holdText(lateHold, current2.pendingMarker?.heldSince ?? current2.dispatchHold?.since));
+      return await this.dispatchResolved(runId, current2, plan, planId, latestIds, cx, markerIds, lease, worktreeRoot, baseBranch);
     } finally {
       this.releaseGuard(this.dispatching, runId, since);
     }
@@ -1760,7 +1787,7 @@ export default class StampedeMod extends View {
   }
 
   /** Dispatch body; `this.dispatching` already holds runId and dispatchWorkers releases it. */
-  async dispatchResolved(runId, current, plan, planId, dispatchedIds, cx, markerIds = [], lease = null, worktreeRoot = null) {
+  async dispatchResolved(runId, current, plan, planId, dispatchedIds, cx, markerIds, lease, worktreeRoot, baseBranch) {
     // Isolation comes from the plan field or the run, never from the request wording.
     const isolation = resolveIsolation(current, plan);
     const wantsSameCheckout = isolation === "tabs";
@@ -1774,13 +1801,13 @@ export default class StampedeMod extends View {
     const overlaps = findScopeOverlaps(plan.tasks);
 
     const round = (current.round || 0) + 1;
-    // Workers still running (a "concurrent" plan) keep their dashboard rows in run.tasks; the rest move to history.
+    // Active and queued workers keep their dashboard rows when a concurrent round starts.
     const carried = (current.tasks ?? []).filter((t) => this.isTaskRunning(current, t));
     const carriedIds = new Set(carried.map((t) => t.id));
     const previousTasks = (current.tasks ?? []).filter((t) => !carriedIds.has(t.id));
     const allHistoricalIds = new Set([
       ...(current.history ?? []).flatMap((h) => (h.tasks ?? []).map((t) => t.id)),
-      ...previousTasks.map((t) => t.id),
+      ...(current.tasks ?? []).map((t) => t.id),
     ]);
     // Run defaults from the setup view; a task-level model always wins.
     const defaultModels = sanitizeDefaultModels((shared(SETUP_KEY) ?? {}).defaultModels);
@@ -1788,6 +1815,7 @@ export default class StampedeMod extends View {
     const book = createLimitBook(current.limits);
     const now = Date.now();
     const rerouted = [];
+    const sharedResources = lease ? scalarResources(lease.resources) : null;
 
     const updated = {
       ...current,
@@ -1852,9 +1880,17 @@ export default class StampedeMod extends View {
           ...(switchedFrom ? { switchedFrom } : {}),
           tabName: `${id} (${harness})`,
           branch: `stampede/${id}`,
+          baseBranch,
           sameCheckout: wantsSameCheckout,
           workerPlacement: placement,
-          ...(lease ? { resources: lease.resources } : {}),
+          ...(t.needs?.length ? {
+            needs: t.needs,
+            resourceQueue: { resources: plan.resources },
+            launchRepo: current.repo,
+            worktreeRoot,
+            leaseScript: lease?.script,
+            leaseRoot: lease?.root,
+          } : sharedResources ? { resources: sharedResources } : {}),
         };
       })],
     };
@@ -1865,104 +1901,15 @@ export default class StampedeMod extends View {
     cx.notify();
 
     try {
-      // Worktrees branch from the plan's "base" (checked in dispatchWorkers), else the checked-out branch.
-      let baseBranch = plan.base;
-      if (!baseBranch) {
-        const baseRes = await gitExec(updated.repo, ["rev-parse", "--abbrev-ref", "HEAD"], updated.machine);
-        baseBranch = baseRes.ok && baseRes.out ? baseRes.out : "HEAD";
-      }
       const launchFailures = [];
-      const newTasks = updated.tasks.filter((t) => !carriedIds.has(t.id));
-
-      for (const task of newTasks) {
-        const agentObj = this.agentFor(task.preferred_harness);
-        task.baseBranch = baseBranch;
-        const workerPrompt = buildWorkerPrompt(task, baseBranch, wantsSameCheckout, lease);
-
-        if (wantsSameCheckout) {
-          const res = run("tab.new", {
-            name: task.tabName,
-            space: updated.spaceId,
-            folder: updated.repo,
-            argv: argvForTask(agentObj, task),
-            task: workerPrompt,
-          });
-          task.tabId = res?.tab ?? null;
-          task.terminal = res?.terminal ?? null;
-          task.spaceId = res?.space ?? updated.spaceId ?? null;
-          task.launchedAt = Date.now();
-        } else {
-          const slug = task.branch.replace(/[^A-Za-z0-9._-]+/g, "-");
-          const wtPath = `${worktreeRoot}/${slug}`;
-          const volumeIssue = await this.worktreeTargetIssue(updated.repo, wtPath, updated.machine);
-          const exists = (await gitExec(updated.repo, ["show-ref", "--verify", "--quiet", `refs/heads/${task.branch}`], updated.machine)).ok;
-          const addArgs = exists
-            ? ["worktree", "add", wtPath, task.branch]
-            : ["worktree", "add", "-b", task.branch, wtPath, baseBranch];
-          const added = volumeIssue ? { ok: false, err: volumeIssue } : await gitExec(updated.repo, addArgs, updated.machine);
-          task.worktree = wtPath;
-          if (!volumeIssue) task.worktreeRoot = worktreeRoot;
-          let usable = added.ok;
-          if (!added.ok && !volumeIssue) {
-            // A worktree left by an earlier run on this branch is still fine to reuse; anything else blocks the task.
-            const head = await gitExec(wtPath, ["rev-parse", "--abbrev-ref", "HEAD"], updated.machine).catch(() => ({ ok: false }));
-            const detected = await detectRepo(wtPath, updated.machine).catch(() => null);
-            usable = head.ok && head.out === task.branch && detected?.top === wtPath && detected.main === updated.repo;
-          }
-          if (!usable) {
-            const reason = firstLine(added.err) || "git worktree add failed";
-            task.launchError = `git worktree add failed: ${reason}`;
-            task.tabId = null;
-            task.terminal = null;
-            task.spaceId = null;
-            launchFailures.push(`${task.id}: ${reason}`);
-            continue;
-          }
-          if (added.ok) {
-            await this.linkNodeModules(updated.repo, wtPath, updated.machine);
-          }
-
-          const runSpaceAlive = updated.spaceId != null && spaces().some((s) => s.id === updated.spaceId);
-          const target = workerLaunchTarget({ isolation, placement: task.workerPlacement, runSpace: updated.spaceId, runSpaceAlive });
-          if (task.workerPlacement === "tabs" && target.kind === "space") {
-            warn(`run ${runId} task ${task.id}: the run's space ${updated.spaceId ?? "(none)"} is gone; opening the worker in a new space instead of a tab.`);
-          }
-          const res = target.kind === "tab"
-            ? run("tab.new", {
-              name: task.tabName,
-              space: target.space,
-              folder: wtPath,
-              argv: argvForTask(agentObj, task),
-              task: workerPrompt,
-            })
-            : run("space.new", {
-              folder: wtPath,
-              machine: updated.machine,
-              tab: task.tabName,
-              argv: argvForTask(agentObj, task),
-              task: workerPrompt,
-            });
-          task.tabId = res?.tab ?? null;
-          task.terminal = res?.terminal ?? null;
-          task.spaceId = res?.space ?? (target.kind === "tab" ? target.space : null) ?? null;
-          task.launchedAt = Date.now();
-        }
+      let launched = 0;
+      for (const planned of updated.tasks.filter((task) => !carriedIds.has(task.id))) {
+        const task = planned.resourceQueue ? this.reserveQueuedWorker(runId, planned.id) : planned;
+        if (!task) continue;
+        const error = await this.launchDispatchedWorker(updated, task, worktreeRoot, cx);
+        if (error) launchFailures.push(`${task.id}: ${error}`);
+        else launched++;
       }
-      // Merge the launched task details into the latest record (other fields, and carried rows, may have moved on).
-      const latest = getRun(store, runId) ?? updated;
-      const launchedById = new Map(newTasks.map((t) => [t.id, t]));
-      const latestIds = new Set((latest.tasks ?? []).map((t) => t.id));
-      putRun(store, {
-        ...latest,
-        tasks: [...(latest.tasks ?? []).map((t) => launchedById.get(t.id) ?? t), ...newTasks.filter((t) => !latestIds.has(t.id))],
-      });
-      // tab.new / space.new may not report the ids: find the workers by tab name and folder.
-      for (const task of newTasks) {
-        if (task.launchError || (task.terminal && task.tabId && task.spaceId)) continue;
-        this.resolveLaunchedWorker(runId, task.id, cx);
-      }
-
-      const launched = newTasks.length - launchFailures.length;
       notify({
         title: round > 1 ? `Stampede Dispatched (Round ${round}: ${launched} workers)` : `Stampede Dispatched (${launched} workers)`,
         body: wantsSameCheckout
@@ -1975,7 +1922,7 @@ export default class StampedeMod extends View {
       if (launchFailures.length) {
         notify({
           title: `Stampede blocked ${launchFailures.length} task${launchFailures.length === 1 ? "" : "s"}`,
-          body: `git worktree add failed, so no worker was opened for: ${launchFailures.join("; ")}`,
+          body: `No worker was opened for: ${launchFailures.join("; ")}`,
           level: "error",
         });
       }
@@ -1991,9 +1938,139 @@ export default class StampedeMod extends View {
     }
   }
 
+  holdsTaskResources(r, task) {
+    if (task.resourceStarting) return true;
+    if (task.resourceQueue || task.launchError || task.finished || !task.needs?.length) return false;
+    const live = this.findWorkerLiveStatus(r, task);
+    if (live.status === "working" || live.status === "blocked") return true;
+    if (live.status === "done") return false;
+    const completion = classifyWorker(task, { facts: this.freshCoreFacts(), graceMs: LAUNCH_GRACE_MS });
+    return !workerRoundOutcome([completion]);
+  }
+
+  /** Explicit needs are exclusive across runs on the same machine. */
+  heldResourceValues(r, taskId) {
+    const held = new Set();
+    for (const other of listRuns(store)) {
+      if ((other.machine ?? null) !== (r.machine ?? null)) continue;
+      for (const task of other.tasks ?? []) {
+        if (other.id === r.id && task.id === taskId) continue;
+        const values = taskResourceValues(task);
+        if (values.length && this.holdsTaskResources(other, task)) {
+          for (const value of values) held.add(value);
+        }
+      }
+    }
+    return held;
+  }
+
+  /** Persist the full reservation before any worker launch awaits I/O. */
+  reserveQueuedWorker(runId, taskId) {
+    const r = getRun(store, runId);
+    const task = r?.tasks?.find((row) => row.id === taskId);
+    if (!task?.resourceQueue || r.phase !== "running") return null;
+    const assignment = assignTaskResources(task.needs, task.resourceQueue.resources, this.heldResourceValues(r, taskId));
+    if (assignment.waitingFor) {
+      if (task.resourceQueue.waitingFor !== assignment.waitingFor) {
+        this.updateTask(runId, taskId, (row) => ({ ...row, resourceQueue: { ...row.resourceQueue, waitingFor: assignment.waitingFor } }));
+      }
+      return null;
+    }
+    const resources = assignment.resources;
+    const claimed = {
+      ...task,
+      title: substituteResources(task.title, resources),
+      request: substituteResources(task.request, resources),
+      resources,
+      resourceQueue: null,
+      resourceStarting: true,
+    };
+    this.updateTask(runId, taskId, () => claimed);
+    return claimed;
+  }
+
+  resumeResourceQueue(r, cx) {
+    if (r.phase !== "running" || !r.tasks?.some((task) => task.needs?.length)) return;
+    this.refreshCoreFacts(cx);
+    if (this.dispatching.has(r.id) || r.tasks.some((task) => task.resourceStarting)) return;
+    for (const waiting of r.tasks) {
+      if (!waiting.resourceQueue) continue;
+      const task = this.reserveQueuedWorker(r.id, waiting.id);
+      if (!task) continue;
+      cx.spawn(async (cx) => {
+        const error = await this.launchDispatchedWorker(r, task, task.worktreeRoot, cx);
+        if (error) notify({ title: "Stampede worker not started", body: `${task.id}: ${error}`, level: "error" });
+      });
+      return;
+    }
+  }
+
+  /** Open a newly dispatched worker, either immediately or after it acquires its resources. */
+  async launchDispatchedWorker(r, task, worktreeRoot, cx) {
+    const repo = task.launchRepo ?? r.repo;
+    const sameCheckout = task.sameCheckout;
+    const result = {};
+    try {
+      const workerPrompt = buildWorkerPrompt(task, task.baseBranch, sameCheckout, this.leaseOfRun(r, task));
+      const argv = argvForTask(this.agentFor(task.preferred_harness), task);
+      let folder = repo;
+      if (!sameCheckout) {
+        const slug = task.branch.replace(/[^A-Za-z0-9._-]+/g, "-");
+        folder = `${worktreeRoot}/${slug}`;
+        const volumeIssue = await this.worktreeTargetIssue(repo, folder, r.machine);
+        result.worktree = folder;
+        if (volumeIssue) throw new Error(`git worktree add failed: ${volumeIssue}`);
+        result.worktreeRoot = worktreeRoot;
+        const exists = (await gitExec(repo, ["show-ref", "--verify", "--quiet", `refs/heads/${task.branch}`], r.machine)).ok;
+        const args = exists
+          ? ["worktree", "add", folder, task.branch]
+          : ["worktree", "add", "-b", task.branch, folder, task.baseBranch];
+        const added = await gitExec(repo, args, r.machine);
+        if (added.ok) {
+          await this.linkNodeModules(repo, folder, r.machine);
+        } else {
+          const head = await gitExec(folder, ["rev-parse", "--abbrev-ref", "HEAD"], r.machine).catch(() => ({ ok: false }));
+          const detected = await detectRepo(folder, r.machine).catch(() => null);
+          if (!(head.ok && head.out === task.branch && detected?.top === folder && detected.main === repo)) {
+            throw new Error(`git worktree add failed: ${firstLine(added.err) || "unknown error"}`);
+          }
+        }
+      }
+
+      if (!isLivePhase(getRun(store, r.id)?.phase)) return null;
+      const runSpaceAlive = r.spaceId != null && spaces().some((s) => s.id === r.spaceId);
+      const target = workerLaunchTarget({
+        isolation: sameCheckout ? "tabs" : "worktrees",
+        placement: task.workerPlacement,
+        runSpace: r.spaceId,
+        runSpaceAlive,
+      });
+      if (!sameCheckout && task.workerPlacement === "tabs" && target.kind === "space") {
+        warn(`run ${r.id} task ${task.id}: the run's space ${r.spaceId ?? "(none)"} is gone; opening the worker in a new space instead of a tab.`);
+      }
+      const res = target.kind === "tab"
+        ? run("tab.new", { name: task.tabName, space: target.space, folder, argv, task: workerPrompt })
+        : run("space.new", { folder, machine: r.machine, tab: task.tabName, argv, task: workerPrompt });
+      result.tabId = res?.tab ?? null;
+      result.terminal = res?.terminal ?? null;
+      result.spaceId = res?.space ?? (target.kind === "tab" ? target.space : null) ?? null;
+      result.launchedAt = Date.now();
+    } catch (error) {
+      result.launchError = String(error?.message ?? error);
+      result.tabId = result.terminal = result.spaceId = null;
+    } finally {
+      this.updateTask(r.id, task.id, (row) => ({ ...row, ...result, ...(task.resourceStarting ? { resourceStarting: false } : {}) }));
+      cx.notify();
+    }
+    if (result.launchedAt != null && !(result.terminal && result.tabId && result.spaceId)) {
+      this.resolveLaunchedWorker(r.id, task.id, cx);
+    }
+    return result.launchError ?? null;
+  }
+
   async integrateBranches(runId, cx) {
     const activeRun = getRun(store, runId);
-    if (!activeRun || !activeRun.tasks?.length || this.busy) return;
+    if (!activeRun || !activeRun.tasks?.length || activeRun.tasks.some((task) => task.resourceQueue || task.resourceStarting) || this.busy) return;
     this.busy = true;
     this.statusMsg = "Integrating verified worker branches onto stampede/integration…";
     cx.notify();
@@ -2618,7 +2695,7 @@ export default class StampedeMod extends View {
 
   /** The folder a replacement worker opens in: the task's worktree, or run.repo for same-checkout runs. */
   failoverFolder(r, task) {
-    return this.taskSameCheckout(r, task) ? r.repo : (task.worktree ?? null);
+    return this.taskSameCheckout(r, task) ? (task.launchRepo ?? r.repo) : (task.worktree ?? null);
   }
 
   /** A task's own isolation (stored at launch); older tasks follow the run. */
@@ -2685,7 +2762,7 @@ export default class StampedeMod extends View {
   fillWorkerIds(runId, taskId, exclude = []) {
     const r = getRun(store, runId);
     const task = (r?.tasks ?? []).find((x) => x.id === taskId);
-    if (!r || !task || task.launchError) return true;
+    if (!r || !task || task.launchError || task.resourceQueue) return true;
     if (task.terminal && task.tabId && task.spaceId) return true;
     const found = task.terminal ? this.idsFromTerminal(task.terminal) : this.lookupWorkerIds(r, task, exclude);
     if (!found) return Boolean(task.terminal);
@@ -2730,7 +2807,7 @@ export default class StampedeMod extends View {
     if (!r || !isLivePhase(r.phase)) return false;
     const now = Date.now();
     if (now - (this.idRepairAt.get(r.id) ?? 0) < ID_REPAIR_INTERVAL_MS) return false;
-    const missing = (r.tasks ?? []).filter((t) => !t.terminal && !t.launchError && !t.merged && (t.tabName || t.worktree));
+    const missing = (r.tasks ?? []).filter((t) => !t.terminal && !t.launchError && !t.merged && !t.resourceQueue && !t.resourceStarting && (t.tabName || t.worktree));
     if (!missing.length) return false;
     this.idRepairAt.set(r.id, now);
     let changed = false;
@@ -2746,7 +2823,7 @@ export default class StampedeMod extends View {
    * its tab name + folder match a live terminal. Counts as running and never offers Relaunch.
    */
   launchPending(r, task) {
-    if (!task || task.terminal || task.launchError) return false;
+    if (!task || task.terminal || task.launchError || task.resourceQueue) return false;
     const at = this.taskLaunchedAt(task);
     if (at != null && Date.now() - at < LAUNCH_GRACE_MS) return true;
     try {
@@ -2776,6 +2853,17 @@ export default class StampedeMod extends View {
     return null;
   }
 
+  /** Replacement attempts keep the original assignment and must reserve it before starting. */
+  reserveReplacementResources(r, task) {
+    if (task.resourceQueue || task.resourceStarting) return false;
+    const values = taskResourceValues(task);
+    if (!values.length) return true;
+    const held = this.heldResourceValues(r, task.id);
+    if (values.some((value) => held.has(value))) return false;
+    this.updateTask(r.id, task.id, (row) => ({ ...row, resourceStarting: true }));
+    return true;
+  }
+
   /**
    * Stops the limited agent and starts the fallback harness in the same folder and space. The
    * worktree is kept as is; the new agent is told to pick up the in-progress work.
@@ -2795,6 +2883,7 @@ export default class StampedeMod extends View {
     const target = pick.target;
     const old = task.preferred_harness;
     const live = this.findWorkerLiveStatus(r, task);
+    if (!this.reserveReplacementResources(r, task)) return;
     this.switching.add(key);
     cx.notify();
     cx.spawn(async (cx) => {
@@ -2866,6 +2955,7 @@ export default class StampedeMod extends View {
         warn(`failover of ${taskId} failed:`, String(e));
         this.updateTask(runId, taskId, (x) => ({ ...x, failoverIssue: `switch failed: ${String(e)}` }));
       } finally {
+        if (task.needs?.length) this.updateTask(runId, taskId, (row) => ({ ...row, resourceStarting: false }));
         this.switching.delete(key);
         cx.notify();
       }
@@ -2874,7 +2964,7 @@ export default class StampedeMod extends View {
 
   /** The dashboard offers Relaunch for a failed/blocked task or one whose terminal is gone, never a working one. */
   canRelaunch(st, task, r = null) {
-    if (st === "working") return false;
+    if (st === "working" || task?.resourceQueue || task?.resourceStarting) return false;
     if (r && this.launchPending(r, task)) return false;
     return st === "blocked" || st === "gone" || st === "failed" || Boolean(task?.launchError);
   }
@@ -2919,10 +3009,15 @@ export default class StampedeMod extends View {
     if (this.switching.has(key)) return;
     const r = getRun(store, runId);
     const task = (r?.tasks ?? []).find((x) => x.id === taskId);
-    if (!r || !task || !isLivePhase(r.phase)) return;
+    if (!r || !task || !isLivePhase(r.phase) || task.resourceQueue || task.resourceStarting) return;
     const live = this.findWorkerLiveStatus(r, task);
     if ((live?.terminal && live.status === "working") || this.launchPending(r, task)) {
       this.updateTask(runId, taskId, (x) => ({ ...x, relaunchIssue: "still working; not relaunched" }));
+      cx.notify();
+      return;
+    }
+    if (!this.reserveReplacementResources(r, task)) {
+      this.updateTask(runId, taskId, (x) => ({ ...x, relaunchIssue: "The assigned resources are in use." }));
       cx.notify();
       return;
     }
@@ -2932,16 +3027,17 @@ export default class StampedeMod extends View {
       try {
         const on = r.machine ?? null;
         const sameCheckout = this.taskSameCheckout(r, task);
+        const repo = task.launchRepo ?? r.repo;
         let baseBranch = task.baseBranch;
         if (!baseBranch) {
-          const b = await gitExec(r.repo, ["rev-parse", "--abbrev-ref", "HEAD"], on);
+          const b = await gitExec(repo, ["rev-parse", "--abbrev-ref", "HEAD"], on);
           baseBranch = b.ok && b.out ? b.out : "HEAD";
         }
-        let folder = r.repo;
+        let folder = repo;
         let worktree = task.worktree ?? null;
         let worktreeRoot = task.worktreeRoot ?? null;
         if (!sameCheckout) {
-          const wt = await this.relaunchWorktree(r, task, baseBranch);
+          const wt = await this.relaunchWorktree({ ...r, repo }, task, baseBranch);
           if (!wt.ok) {
             this.updateTask(runId, taskId, (x) => ({ ...x, relaunchIssue: `relaunch failed: ${wt.reason}` }));
             return;
@@ -3035,6 +3131,7 @@ export default class StampedeMod extends View {
         warn(`relaunch of ${taskId} failed:`, String(e));
         this.updateTask(runId, taskId, (x) => ({ ...x, relaunchIssue: `relaunch failed: ${String(e?.message ?? e)}` }));
       } finally {
+        if (task.needs?.length) this.updateTask(runId, taskId, (row) => ({ ...row, resourceStarting: false }));
         this.switching.delete(key);
         cx.notify();
       }
@@ -3063,6 +3160,7 @@ export default class StampedeMod extends View {
 
   findWorkerLiveStatus(activeRun, task) {
     if (!task) return { spaceId: null, tabId: null, terminal: null, status: "unknown" };
+    if (task.resourceQueue) return { spaceId: null, tabId: null, terminal: null, status: "waiting" };
 
     const allSpaces = spaces();
     const allPanes = panes();
@@ -3260,9 +3358,10 @@ export default class StampedeMod extends View {
       : null;
     const issue = activeRun.markerIssue;
     const overlaps = Array.isArray(activeRun.scopeOverlaps) ? activeRun.scopeOverlaps : [];
-    // Warn only: another live run in another space holds one of this run's resource locks.
+    // Plan-level scalar declarations still get the cross-run advisory.
     const resourcesText = formatResources(activeRun.resources);
     const conflicts = isLivePhase(activeRun.phase) ? resourceConflicts({ run: activeRun, runs: listRuns(store) }) : [];
+    const resourceAdvisory = activeRun.tasks?.some((task) => task.needs?.length) ? "" : " Warning only; dispatch is not held.";
     const shortValue = (v) => (v.length > 12 ? `${v.slice(0, 4)}…` : v);
     const conflictText = (c) => `${c.name} ${shortValue(c.value)} (space ${spaces().find((s) => s.id === c.otherSpaceId)?.name ?? c.otherSpaceId ?? "?"})`;
     const notice = (id, color, title, lines) =>
@@ -3346,7 +3445,7 @@ export default class StampedeMod extends View {
       .when(conflicts.length > 0, (el) =>
         el.child(notice("stampede-resource-conflict", yellow, `Resource also used by another run: ${conflicts.length ? conflictText(conflicts[0]) : ""}`,
           conflicts.slice(1, 6).map(conflictText)
-            .concat([`Shared locks: ${[...new Set(conflicts.map((c) => resourceLockName(c.name, c.value)))].join(", ")}. Warning only; dispatch is not held.`]))),
+            .concat([`Shared locks: ${[...new Set(conflicts.map((c) => resourceLockName(c.name, c.value)))].join(", ")}.${resourceAdvisory}`]))),
       )
       .when(overlaps.length > 0, (el) =>
         el.child(notice("stampede-overlaps", yellow, `write_scope overlaps (${overlaps.length}); dispatched anyway`,
@@ -3413,6 +3512,10 @@ export default class StampedeMod extends View {
                       const live = this.findWorkerLiveStatus(activeRun, task);
                       // A task whose worktree could not be created never got a worker: show it blocked.
                       const st = task.launchError ? "blocked" : (live?.status ?? "unknown");
+                      const waitingFor = task.resourceQueue?.waitingFor;
+                      const statusText = waitingFor ? `waiting on ${waitingFor}`
+                        : task.resourceQueue ? "waiting for resources"
+                        : task.resourceStarting && !task.terminal ? "starting…" : st;
                       const relaunchKey = `${activeRun.id}:${task.id}`;
                       const relaunching = this.switching.has(relaunchKey);
                       const relaunchable = isLivePhase(activeRun.phase) && !relaunching && this.canRelaunch(st, task, activeRun);
@@ -3480,7 +3583,7 @@ export default class StampedeMod extends View {
                                       .child(live.terminal),
                                   ),
                                 )
-                                .child(div().text_size(11).text_color(badgeColor).child(relaunching ? "relaunching…" : st))
+                                .child(div().text_size(11).text_color(badgeColor).child(relaunching ? "relaunching…" : statusText))
                                 .when(relaunchable, (d) =>
                                   d.child(
                                     div()
@@ -3527,7 +3630,7 @@ export default class StampedeMod extends View {
               )
               .child(Scrollbar.vertical("stampede-task-list").absolute().inset_0()),
           )
-          .when(!activeRun.sameCheckout, (d) =>
+          .when(!activeRun.sameCheckout && !activeRun.tasks?.some((task) => task.resourceQueue || task.resourceStarting), (d) =>
             d.child(
               div()
                 .id("stampede-dash-integrate")

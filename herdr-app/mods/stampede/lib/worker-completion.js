@@ -5,7 +5,7 @@
  */
 
 /** Statuses a worker can have for completion purposes. */
-export const WORKER_STATUSES = Object.freeze(["done", "idle", "working", "blocked", "gone", "launch-error", "unknown"]);
+export const WORKER_STATUSES = Object.freeze(["done", "idle", "working", "blocked", "gone", "launch-error", "unknown", "waiting"]);
 
 /** Clearly undelivered sends are retried at most this many times in all, then the notice fails. */
 export const MAX_SEND_ATTEMPTS = 4;
@@ -58,7 +58,7 @@ export function workerRoundOutcome(workers) {
         stopped.push(id);
         break;
       default:
-        // working, blocked, unknown and anything unrecognised keep the round open.
+        // Waiting, working, blocked, unknown and unrecognised states keep the round open.
         return null;
     }
   }
@@ -118,6 +118,7 @@ export function attemptKey(task) {
 /**
  * A task's completion status from core terminal facts.
  *
+ * - waiting: dispatch is queued until all required resources are free.
  * - launch-error: the worker was never opened.
  * - unknown: launch not confirmed (no terminal id yet, a switch/relaunch in progress, or launched
  *   within the grace period), the terminal id is not listed by the core (missing, never verified as
@@ -135,6 +136,8 @@ export function attemptKey(task) {
  */
 export function classifyWorker(task, { facts, pending = false, switching = false, now = Date.now(), graceMs = 60_000 } = {}) {
   if (!task) return { status: "unknown", settledTurn: false, reason: "no task" };
+  if (task.resourceQueue) return { status: "waiting", settledTurn: false, reason: task.resourceQueue.waitingFor };
+  if (task.resourceStarting) return { status: "unknown", settledTurn: false, reason: "worker launch in progress" };
   if (task.launchError) return { status: "launch-error", settledTurn: false };
   if (switching) return { status: "unknown", settledTurn: false, reason: "switch in progress" };
   if (typeof task.terminal !== "string" || !task.terminal.trim()) {
