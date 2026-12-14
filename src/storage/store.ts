@@ -72,7 +72,7 @@ export interface HarnessHealthRecord {
   updated_at: number;
 }
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export interface LeaseInfo {
   workerId: string;
@@ -124,7 +124,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   integration_branch TEXT,
   model TEXT,
   effort TEXT,
-  fallback_harnesses TEXT
+  fallback_harnesses TEXT,
+  resource_locks TEXT
 );
 CREATE TABLE IF NOT EXISTS task_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -160,6 +161,7 @@ const ADDED_COLUMNS = [
   "model TEXT",
   "effort TEXT",
   "fallback_harnesses TEXT",
+  "resource_locks TEXT",
 ];
 
 export class Store {
@@ -234,19 +236,20 @@ export class Store {
             integration_branch TEXT,
             model TEXT,
             effort TEXT,
-            fallback_harnesses TEXT
+            fallback_harnesses TEXT,
+            resource_locks TEXT
           );
           INSERT INTO tasks_v2 (
             id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
             validation_commands,preferred_harness,required_skills,risk,state,
             worker_id,worktree_path,branch,lease_token,attempt,lease_expires_at,
-            workspace_id,report,verified_commit,integrated_commit,integration_branch,model,effort,fallback_harnesses
+            workspace_id,report,verified_commit,integrated_commit,integration_branch,model,effort,fallback_harnesses,resource_locks
           )
           SELECT
             id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
             validation_commands,preferred_harness,required_skills,risk,state,
             worker_id,worktree_path,branch,lease_token,attempt,lease_expires_at,
-            workspace_id,report,verified_commit,integrated_commit,integration_branch,model,effort,fallback_harnesses
+            workspace_id,report,verified_commit,integrated_commit,integration_branch,model,effort,fallback_harnesses,resource_locks
           FROM tasks;
           DROP TABLE tasks;
           ALTER TABLE tasks_v2 RENAME TO tasks;
@@ -441,8 +444,8 @@ export class Store {
       this.db
         .prepare(
           `INSERT INTO tasks (id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
-           validation_commands,preferred_harness,required_skills,risk,state,model,effort,fallback_harnesses)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+           validation_commands,preferred_harness,required_skills,risk,state,model,effort,fallback_harnesses,resource_locks)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           c.id, c.title, c.objective, JSON.stringify(c.depends_on), JSON.stringify(c.write_scope),
@@ -450,6 +453,7 @@ export class Store {
           JSON.stringify(c.validation_commands), c.preferred_harness, JSON.stringify(c.required_skills),
           c.risk, state, c.model ?? null, c.effort ?? null,
           c.fallback_harnesses === undefined ? null : JSON.stringify(c.fallback_harnesses),
+          c.resource_locks === undefined ? null : JSON.stringify(c.resource_locks),
         );
       this.logEvent(c.id, null, state, "inserted");
     });
@@ -545,6 +549,9 @@ function toRecord(row: Record<string, unknown>): TaskRecord {
   if (row.effort !== undefined && row.effort !== null) rec.contract.effort = row.effort as TaskContract["effort"];
   if (row.fallback_harnesses !== undefined && row.fallback_harnesses !== null) {
     rec.contract.fallback_harnesses = JSON.parse(row.fallback_harnesses as string) as string[];
+  }
+  if (row.resource_locks !== undefined && row.resource_locks !== null) {
+    rec.contract.resource_locks = JSON.parse(row.resource_locks as string) as string[];
   }
   return rec;
 }

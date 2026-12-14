@@ -34,6 +34,8 @@ export interface PlanInput {
   model?: string;
   effort?: TaskContract["effort"];
   fallback?: string[];
+  /** Exclusive resource lock keys (name-value) held while the task is active. */
+  resourceLocks?: string[];
 }
 
 function isTaskContract(x: PlanInput | TaskContract): x is TaskContract {
@@ -61,6 +63,7 @@ export function buildContract(p: PlanInput, harness: string): TaskContract {
     risk: p.risk ?? "low",
     ...(p.model !== undefined ? { model: p.model.trim() } : {}),
     ...(p.effort !== undefined ? { effort: p.effort } : {}),
+    ...(p.resourceLocks !== undefined && p.resourceLocks.length > 0 ? { resource_locks: [...new Set(p.resourceLocks)] } : {}),
     ...(p.fallback !== undefined ? { fallback_harnesses: [...new Set(p.fallback.map(normalizeHarnessKind))].filter((h) => h !== normalizeHarnessKind(p.harness ?? harness)) } : {}),
   };
   return contract;

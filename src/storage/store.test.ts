@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { Store, defaultDbPath, canTransition } from "./store.js";
+import { Store, defaultDbPath, canTransition, SCHEMA_VERSION } from "./store.js";
 import type { TaskContract } from "./contract.js";
 
 const contract = (id = "t1"): TaskContract => ({
@@ -55,7 +55,7 @@ test("task persists across close/reopen in a temp state dir", () => {
   }
 });
 
-test("v2 database migrates task rows to schema v3", () => {
+test("v2 database migrates task rows to the current schema", () => {
   const dir = mkdtempSync(join(tmpdir(), "stampede-v2-"));
   const path = join(dir, "state.db");
   try {
@@ -81,16 +81,16 @@ test("v2 database migrates task rows to schema v3", () => {
     assert.equal(rec.contract.objective, "keep me");
     assert.equal(rec.state, "ready");
     const cols = store["db"].prepare("PRAGMA table_info(tasks)").all() as { name: string }[];
-    assert.ok(["model", "effort", "fallback_harnesses"].every((name) => cols.some((c) => c.name === name)));
-    assert.equal((store["db"].prepare("PRAGMA user_version").get() as { user_version: number }).user_version, 3);
+    assert.ok(["model", "effort", "fallback_harnesses", "resource_locks"].every((name) => cols.some((c) => c.name === name)));
+    assert.equal((store["db"].prepare("PRAGMA user_version").get() as { user_version: number }).user_version, SCHEMA_VERSION);
     store.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("task model fields round trip", () => {
   const store = new Store(":memory:");
-  store.insertTask({ ...contract(), model: "gpt-5", effort: "high", fallback_harnesses: ["agy", "claude"] });
-  assert.deepEqual(store.getTask("t1")!.contract, { ...contract(), model: "gpt-5", effort: "high", fallback_harnesses: ["agy", "claude"] });
+  store.insertTask({ ...contract(), model: "gpt-5", effort: "high", fallback_harnesses: ["agy", "claude"], resource_locks: ["port-3001"] });
+  assert.deepEqual(store.getTask("t1")!.contract, { ...contract(), model: "gpt-5", effort: "high", fallback_harnesses: ["agy", "claude"], resource_locks: ["port-3001"] });
   store.close();
 });
 

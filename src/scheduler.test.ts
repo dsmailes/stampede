@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { Store } from "./storage/store.js";
 import type { TaskContract } from "./storage/contract.js";
 import { scheduleReady } from "./scheduler.js";
+import { planTasks } from "./coordinator.js";
+import { validateLeaderPlan } from "./console.js";
 
 function makeTask(id: string, dependsOn: string[] = [], harness = "codex"): TaskContract {
   return {
@@ -128,4 +130,75 @@ test("scheduler: atomic lease exclusivity across two connections to the same SQL
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("scheduler: never runs two tasks that hold the same resource lock; a blocked task waits, then starts", () => {
+  const store = new Store(":memory:");
+  store.insertTask({ ...makeTask("s1"), resource_locks: ["simulator-ABC"] }, "ready");
+  store.insertTask({ ...makeTask("s2"), resource_locks: ["simulator-ABC"] }, "ready");
+  store.insertTask({ ...makeTask("p1"), resource_locks: ["port-3001"] }, "ready");
+  store.insertTask(makeTask("plain"), "ready");
+
+  // s2 shares s1's lock, so it is skipped (not failed) while p1 takes the second slot
+  const b1 = scheduleReady(store, { maxConcurrency: 3 });
+  assert.deepEqual(b1.map((s) => s.taskId), ["s1", "p1", "plain"]);
+  assert.equal(store.getTask("s2")!.state, "ready");
+
+  // While s1 is active (even with free slots), s2 keeps waiting
+  store.updateState("s1", "running");
+  store.updateState("p1", "running");
+  store.updateState("p1", "reported");
+  store.updateState("p1", "verified");
+  assert.deepEqual(scheduleReady(store, { maxConcurrency: 3 }), []);
+  assert.equal(store.getTask("s2")!.state, "ready");
+
+  // Holder finishes (even as failed) -> waiter starts
+  store.updateState("s1", "failed");
+  const b2 = scheduleReady(store, { maxConcurrency: 3 });
+  assert.deepEqual(b2.map((s) => s.taskId), ["s2"]);
+  store.close();
+});
+
+test("scheduler: tasks without resource locks behave as before", () => {
+  const store = new Store(":memory:");
+  for (const id of ["a", "b"]) store.insertTask(makeTask(id), "ready");
+  assert.deepEqual(scheduleReady(store, { maxConcurrency: 2 }).map((s) => s.taskId), ["a", "b"]);
+  assert.equal(store.getTask("a")!.contract.resource_locks, undefined);
+  store.close();
+});
+
+test("scheduler: range resources from a validated plan give distinct values that run in parallel", () => {
+  const check = validateLeaderPlan(
+    {
+      approvedByUser: true,
+      resources: { port: "3001-3002", sim: "SIM-1" },
+      tasks: [
+        { id: "a", request: "serve on {{resource:port}}", write_scope: ["src/a/**"], needs: ["port"] },
+        { id: "b", request: "serve on {{resource:port}}", write_scope: ["src/b/**"], needs: ["port"] },
+        { id: "c", request: "serve on {{resource:port}}", write_scope: ["src/c/**"], needs: ["port", "sim"] },
+        { id: "d", request: "boot {{resource:sim}}", write_scope: ["src/d/**"], needs: ["sim"] },
+      ],
+    },
+    "codex",
+  );
+  assert.ok(check.ok, check.ok ? "" : check.error);
+  const store = new Store(":memory:");
+  planTasks(store, check.plan.tasks, "codex");
+  assert.deepEqual(store.getTask("a")!.contract.resource_locks, ["port-3001"]);
+  assert.deepEqual(store.getTask("b")!.contract.resource_locks, ["port-3002"]);
+  assert.deepEqual(store.getTask("c")!.contract.resource_locks, ["port-3001", "sim-SIM-1"]);
+
+  // a and b get different ports and run together; c (port 3001 again) waits for a; d waits for nobody yet
+  const b1 = scheduleReady(store, { maxConcurrency: 4 });
+  assert.deepEqual(b1.map((s) => s.taskId), ["a", "b", "d"]);
+  store.updateState("a", "running");
+  store.updateState("a", "reported");
+  store.updateState("a", "verified");
+  // c still blocked by d holding sim
+  assert.deepEqual(scheduleReady(store, { maxConcurrency: 4 }), []);
+  store.updateState("d", "running");
+  store.updateState("d", "reported");
+  store.updateState("d", "verified");
+  assert.deepEqual(scheduleReady(store, { maxConcurrency: 4 }).map((s) => s.taskId), ["c"]);
+  store.close();
 });

@@ -16,6 +16,7 @@ import {
   installHerdrAppMod,
   buildLeaderPrompt,
   resourceLockName,
+  parseResourceRange,
   substituteResources,
   defaultLeaseScriptPath,
   defaultLeaseRoot,
@@ -1068,3 +1069,117 @@ test("console: buildLeaderPrompt contains ticket guidance in step 3 and updated 
 
 
 
+
+test("console: validateLeaderPlan validates task needs", () => {
+  const base = {
+    approvedByUser: true,
+    resources: { sim: "SIM-1", port: "4000" },
+    tasks: [{ id: "a", request: "Use {{resource:sim}}", write_scope: ["src/a/**"] }],
+  };
+  const withNeeds = (needs: unknown, extra: Record<string, unknown> = {}) =>
+    validateLeaderPlan({ ...base, ...extra, tasks: [{ ...base.tasks[0], needs }] }, "claude");
+
+  const ok = withNeeds(["sim"]);
+  assert.ok(ok.ok);
+  if (ok.ok) {
+    assert.deepEqual(ok.plan.tasks[0]!.resourceLocks, ["sim-SIM-1"]);
+    assert.match(ok.plan.tasks[0]!.request, / sim-SIM-1 -- <command>/);
+  }
+
+  const dup = withNeeds(["sim", "sim"]);
+  assert.equal(dup.ok, false);
+  if (!dup.ok) assert.match(dup.error, /tasks\[0\]\.needs lists resource "sim" more than once/);
+
+  const unknown = withNeeds(["gpu"]);
+  assert.equal(unknown.ok, false);
+  if (!unknown.ok) assert.match(unknown.error, /unknown resource "gpu"\. Known resources: sim, port\./);
+
+  const noResources = validateLeaderPlan(
+    { approvedByUser: true, tasks: [{ request: "x", write_scope: ["src/a/**"], needs: ["sim"] }] },
+    "claude",
+  );
+  assert.equal(noResources.ok, false);
+  if (!noResources.ok) assert.match(noResources.error, /Known resources: none/);
+
+  for (const bad of ["sim", [1], [""], { sim: true }]) {
+    const r = withNeeds(bad);
+    assert.equal(r.ok, false, `needs ${JSON.stringify(bad)} must be rejected`);
+    if (!r.ok) assert.match(r.error, /needs must be an array of plan resource names/);
+  }
+
+  // Plans without needs keep their previous shape
+  const none = validateLeaderPlan(base, "claude");
+  assert.ok(none.ok);
+  if (none.ok) assert.equal(none.plan.tasks[0]!.resourceLocks, undefined);
+});
+
+test("console: parseResourceRange accepts A-B ranges of at most 64 values", () => {
+  assert.deepEqual(parseResourceRange("3001-3004"), { start: 3001, end: 3004 });
+  assert.deepEqual(parseResourceRange("7-7"), { start: 7, end: 7 });
+  assert.deepEqual(parseResourceRange("1-64"), { start: 1, end: 64 });
+  assert.equal(parseResourceRange("SIM-1"), null);
+  assert.equal(parseResourceRange("3001"), null);
+  assert.match((parseResourceRange("5-3") as { error: string }).error, /greater than end/);
+  assert.match((parseResourceRange("1-65") as { error: string }).error, /at most 64/);
+});
+
+test("console: range resources assign each needing task its own value", () => {
+  const res = validateLeaderPlan(
+    {
+      approvedByUser: true,
+      resources: { port: "3001-3002" },
+      tasks: [
+        { id: "a", title: "A on {{resource:port}}", request: "Listen on {{resource:port}}", write_scope: ["src/a/**"], needs: ["port"] },
+        { id: "b", request: "Listen on {{resource:port}}", write_scope: ["src/b/**"], needs: ["port"] },
+        { id: "c", request: "Listen on {{resource:port}}", write_scope: ["src/c/**"], needs: ["port"] },
+      ],
+    },
+    "claude",
+  );
+  assert.ok(res.ok, res.ok ? "" : res.error);
+  if (!res.ok) return;
+  const [a, b, c] = res.plan.tasks;
+  assert.equal(a!.title, "A on 3001");
+  assert.match(a!.request, /^Listen on 3001\n/);
+  assert.match(a!.request, /Resources for this run[^\n]*: port=3001\n/);
+  assert.match(a!.request, / port-3001 -- <command>/);
+  assert.deepEqual(a!.resourceLocks, ["port-3001"]);
+  assert.match(b!.request, /^Listen on 3002\n/);
+  assert.deepEqual(b!.resourceLocks, ["port-3002"]);
+  // More tasks than values: values are reused, and the scheduler serializes the sharers
+  assert.match(c!.request, /^Listen on 3001\n/);
+  assert.deepEqual(c!.resourceLocks, ["port-3001"]);
+  assert.deepEqual(res.plan.resources, { port: "3001-3002" });
+});
+
+test("console: referencing a range without needing it is a validation error", () => {
+  const plan = (task: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+    validateLeaderPlan(
+      { approvedByUser: true, resources: { port: "3001-3004" }, ...extra, tasks: [{ request: "x", write_scope: ["src/a/**"], ...task }] },
+      "claude",
+    );
+  const req = plan({ request: "Listen on {{resource:port}}" });
+  assert.equal(req.ok, false);
+  if (!req.ok) assert.match(req.error, /tasks\[0\]: Resource "port" is a range \(3001-3004\); a task must list it in "needs"/);
+
+  const title = plan({ title: "On {{resource:port}}" });
+  assert.equal(title.ok, false);
+
+  const planTitle = plan({ needs: ["port"] }, { title: "Ports {{resource:port}}" });
+  assert.equal(planTitle.ok, false);
+  if (!planTitle.ok) assert.match(planTitle.error, /is a range/);
+
+  // Invalid range values are rejected when needed
+  const tooBig = validateLeaderPlan(
+    { approvedByUser: true, resources: { port: "1-100" }, tasks: [{ request: "x", write_scope: ["src/a/**"], needs: ["port"] }] },
+    "claude",
+  );
+  assert.equal(tooBig.ok, false);
+  if (!tooBig.ok) assert.match(tooBig.error, /invalid range: range has 100 values \(at most 64\)/);
+});
+
+test("console: buildLeaderPrompt lists needs among optional task fields", () => {
+  const prompt = buildLeaderPrompt({ leader: "claude", workers: ["claude", "codex"], marker: "STAMPEDE_PLAN:" });
+  assert.match(prompt, /Tasks may optionally include [^\n]*`needs` \(an array of plan resource names/);
+  assert.match(prompt, /"A-B" is a range/);
+});

@@ -16,6 +16,11 @@ export interface TaskContract {
   model?: string;
   effort?: "low" | "medium" | "high";
   fallback_harnesses?: string[];
+  /**
+   * Exclusive resource lock keys (e.g. "simulator-ABC", "port-3002") this task holds while active.
+   * No two active tasks may share a key; a blocked task waits for the holder to finish.
+   */
+  resource_locks?: string[];
 }
 
 const STRING_FIELDS = ["id", "title", "objective", "preferred_harness"] as const;
@@ -75,6 +80,7 @@ export function validate(input: unknown): string[] {
     if (c.model !== undefined && (typeof c.model !== "string" || (c.model.trim() !== "" && !/^[A-Za-z0-9._:\/-]{1,80}$/.test(c.model.trim())))) err("field 'model' must be a valid model name");
     if (c.effort !== undefined && !["low", "medium", "high"].includes(String(c.effort))) err("field 'effort' must be low, medium, or high");
     if (c.fallback_harnesses !== undefined && (!Array.isArray(c.fallback_harnesses) || c.fallback_harnesses.some((h) => typeof h !== "string" || !h.trim()))) err("field 'fallback_harnesses' must be an array of harness names");
+    if (c.resource_locks !== undefined && (!Array.isArray(c.resource_locks) || c.resource_locks.some((k) => typeof k !== "string" || !k.trim()))) err("field 'resource_locks' must be an array of non-empty strings");
     if (Array.isArray(c.write_scope)) {
       if (c.write_scope.length === 0) err("write_scope must not be empty");
       for (const g of c.write_scope) {

@@ -289,9 +289,48 @@ export function resourceLockName(name: string, value: string): string {
   return raw.replace(/[^A-Za-z0-9_.-]/g, "_").slice(0, 100);
 }
 
-export function substituteResources(text: string, resources: Record<string, string> = {}): string {
+export const MAX_RESOURCE_RANGE_VALUES = 64;
+
+/**
+ * Parse a resource range value "A-B" (non-negative integers, A <= B, at most 64 values).
+ * Returns null when the value is not range-shaped (a plain value), or an error string when
+ * it is range-shaped but invalid.
+ */
+export function parseResourceRange(value: string): { start: number; end: number } | { error: string } | null {
+  const m = /^(\d+)-(\d+)$/.exec(value);
+  if (!m) return null;
+  const start = Number(m[1]);
+  const end = Number(m[2]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return { error: "range bounds are too large" };
+  if (start > end) return { error: `range start ${start} is greater than end ${end}` };
+  if (end - start + 1 > MAX_RESOURCE_RANGE_VALUES) {
+    return { error: `range has ${end - start + 1} values (at most ${MAX_RESOURCE_RANGE_VALUES})` };
+  }
+  return { start, end };
+}
+
+function isValidRange(value: string): boolean {
+  const r = parseResourceRange(value);
+  return r !== null && !("error" in r);
+}
+
+/**
+ * Replace {{resource:NAME}} placeholders with values from `resources`. When `rangeNames` is given,
+ * a placeholder naming one of them throws: a range is only usable by a task that lists it in "needs"
+ * (and then `resources` carries that task's assigned value instead of the range).
+ */
+export function substituteResources(
+  text: string,
+  resources: Record<string, string> = {},
+  rangeNames: ReadonlySet<string> = new Set(),
+): string {
   return text.replace(/\{\{resource:([^}]+)\}\}/g, (_match, name) => {
     const key = name.trim();
+    if (rangeNames.has(key)) {
+      throw new Error(
+        `Resource "${key}" is a range (${resources[key] ?? "A-B"}); a task must list it in "needs" to reference {{resource:${key}}}.`,
+      );
+    }
     if (Object.prototype.hasOwnProperty.call(resources, key)) {
       return resources[key]!;
     }
@@ -313,7 +352,12 @@ function determineLockName(
   requestRaw: string,
   titleRaw: string | undefined,
   resources: Record<string, string>,
+  needs: readonly string[] = [],
 ): string {
+  if (needs.length === 1) {
+    const name = needs[0]!;
+    return resourceLockName(name, resources[name]!);
+  }
   const matches = new Set<string>();
   const re = /\{\{resource:([^}]+)\}\}/g;
   let m: RegExpExecArray | null;
@@ -380,6 +424,12 @@ export function validateLeaderPlan(payload: unknown, defaultHarness: string): Le
     validatedResources = resMap;
   }
 
+  // Valid range resources ("A-B"); each task that needs one is assigned its own value in turn.
+  const rangeNames = new Set(
+    Object.entries(validatedResources ?? {}).filter(([, v]) => isValidRange(v)).map(([k]) => k),
+  );
+  const rangeCursor = new Map<string, number>();
+
   const seenIds = new Set<string>();
   const tasks: PlanInput[] = [];
   for (let i = 0; i < obj.tasks.length; i++) {
@@ -430,22 +480,62 @@ export function validateLeaderPlan(payload: unknown, defaultHarness: string): Le
     const rawRequest = request;
     let title = rawTitle;
 
-    try {
-      if (title) {
-        title = substituteResources(title, validatedResources);
+    let needs: string[] | undefined;
+    if (t.needs !== undefined && t.needs !== null) {
+      if (!Array.isArray(t.needs) || t.needs.some((n) => typeof n !== "string" || !n.trim())) {
+        return { ok: false, error: `tasks[${i}].needs must be an array of plan resource names.` };
       }
-      request = substituteResources(request, validatedResources);
-    } catch (err) {
-      return { ok: false, error: (err as Error).message };
+      needs = [];
+      for (const rawName of t.needs as string[]) {
+        const name = rawName.trim();
+        if (needs.includes(name)) {
+          return { ok: false, error: `tasks[${i}].needs lists resource "${name}" more than once.` };
+        }
+        if (!validatedResources || !Object.prototype.hasOwnProperty.call(validatedResources, name)) {
+          const known = validatedResources ? Object.keys(validatedResources) : [];
+          return {
+            ok: false,
+            error: `tasks[${i}].needs names unknown resource "${name}". Known resources: ${known.length > 0 ? known.join(", ") : "none"}.`,
+          };
+        }
+        const range = parseResourceRange(validatedResources[name]!);
+        if (range && "error" in range) {
+          return { ok: false, error: `Resource "${name}" value "${validatedResources[name]}" is an invalid range: ${range.error}.` };
+        }
+        needs.push(name);
+      }
     }
 
-    if (validatedResources && Object.keys(validatedResources).length > 0) {
-      const resList = Object.entries(validatedResources)
+    // This task's view of the resources: each needed range resolves to the value assigned to this task.
+    const taskResources: Record<string, string> | undefined = validatedResources ? { ...validatedResources } : undefined;
+    for (const name of needs ?? []) {
+      const range = parseResourceRange(validatedResources![name]!);
+      if (range && !("error" in range)) {
+        const idx = rangeCursor.get(name) ?? 0;
+        rangeCursor.set(name, idx + 1);
+        taskResources![name] = String(range.start + (idx % (range.end - range.start + 1)));
+      }
+    }
+    const unneededRanges = new Set([...rangeNames].filter((n) => !(needs ?? []).includes(n)));
+
+    try {
+      if (title) {
+        title = substituteResources(title, taskResources, unneededRanges);
+      }
+      request = substituteResources(request, taskResources, unneededRanges);
+    } catch (err) {
+      return { ok: false, error: `tasks[${i}]: ${(err as Error).message}` };
+    }
+
+    const resourceLocks = (needs ?? []).map((n) => resourceLockName(n, taskResources![n]!));
+
+    if (taskResources && Object.keys(taskResources).length > 0) {
+      const resList = Object.entries(taskResources)
         .map(([k, v]) => `${k}=${v}`)
         .join(", ");
       const leaseScript = defaultLeaseScriptPath();
       const root = defaultLeaseRoot();
-      const lockName = determineLockName(rawRequest, rawTitle, validatedResources);
+      const lockName = determineLockName(rawRequest, rawTitle, taskResources, needs);
       const line1 = `Resources for this run (use only these; never another run's or project's): ${resList}`;
       const line2 = `Run every command that uses one under its host-wide lock: sh ${leaseScript} --root ${root} ${lockName} -- <command>. Sandboxed harnesses need write access to ${root}.`;
       request = `${request.trim()}\n\n${line1}\n${line2}`;
@@ -496,12 +586,13 @@ export function validateLeaderPlan(payload: unknown, defaultHarness: string): Le
       model,
       effort: effort as PlanInput["effort"],
       fallback,
+      ...(resourceLocks.length > 0 ? { resourceLocks } : {}),
     });
   }
 
   let title = typeof obj.title === "string" && obj.title.trim() ? obj.title.trim() : "Stampede Plan";
   try {
-    title = substituteResources(title, validatedResources);
+    title = substituteResources(title, validatedResources, rangeNames);
   } catch (err) {
     return { ok: false, error: (err as Error).message };
   }
@@ -546,7 +637,7 @@ export function buildLeaderPrompt(opts: { leader: string; workers: string[]; mar
     `Follow these rules carefully:`,
     `1. Greet the user briefly and ask what they want to build, refactor, or fix (or clarify their request if they already stated it).`,
     `2. Inspect the repository in read-only mode as needed. Do NOT edit files directly from this Leader tab — workers will execute in isolated git worktrees. If the repository documents exclusive resources (simulators, emulators, devices, ports, test databases), list the ones this plan uses in a plan-level "resources" object and refer to them in requests as {{resource:NAME}}; never choose one just because it is free or running.`,
-    `3. Propose a clear parallel task breakdown where independent tasks have **disjoint \`write_scope\` globs** (no two parallel tasks may touch the same file) and assign each task a \`preferred_harness\` from [${workerList}]. Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment. Tasks may optionally include \`model\` (for example claude: \"sonnet\", codex: \"gpt-5-codex\"), codex \`effort\` (low|medium|high), and ordered \`fallback\` harness names. Tasks may set "ticket" (a card or issue reference, e.g. "fizzy:187" or a URL); if the repository documents an issue tracker, give each task its ticket and update the tracker when a round is dispatched and when it is merged.`,
+    `3. Propose a clear parallel task breakdown where independent tasks have **disjoint \`write_scope\` globs** (no two parallel tasks may touch the same file) and assign each task a \`preferred_harness\` from [${workerList}]. Assign harnesses by fit and spread the work across them; do not favour your own harness, and give a one-line reason for each assignment. Tasks may optionally include \`model\` (for example claude: \"sonnet\", codex: \"gpt-5-codex\"), codex \`effort\` (low|medium|high), ordered \`fallback\` harness names, and \`needs\` (an array of plan resource names the task uses exclusively; tasks needing the same resource never run at the same time, and a resource value "A-B" is a range of integers from which each task needing it gets its own value). Tasks may set "ticket" (a card or issue reference, e.g. "fizzy:187" or a URL); if the repository documents an issue tracker, give each task its ticket and update the tracker when a round is dispatched and when it is merged.`,
     `4. Ask the user to confirm or adjust the plan. Do NOT emit the final marker until the user explicitly approves the plan.`,
     `Never use the reserved planId "EXAMPLE" in a real plan.`,
     `5. Once the user approves, output the handoff marker at the very end of your message on a single line with valid JSON (include a unique planId like "round-1"):`,
