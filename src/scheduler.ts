@@ -3,6 +3,7 @@ import type { TaskContract } from "./storage/contract.js";
 import type { Store, TaskState } from "./storage/store.js";
 import type { HarnessCapabilities } from "./adapters/harnesses.js";
 import { computeReadySet } from "./task-graph.js";
+import { resolveContractResources } from "./resources.js";
 
 export const DEFAULT_MAX_CONCURRENCY = 2;
 
@@ -201,7 +202,9 @@ export function scheduleReady(store: Store, opts: SchedulerOptions = {}): Schedu
     const leaseToken = idGen();
     const leaseExpiresAt = nowMs + leaseMs;
 
-    const won = store.claimLease(c.id, {
+    // For a task with needs, the store assigns a free value per need in the same transaction.
+    // No free value: the task stays 'ready' (a plain wait) and is retried when a holder finishes.
+    const { won } = store.claimLeaseWithResources(c.id, {
       workerId,
       branch,
       leaseToken,
@@ -213,7 +216,10 @@ export function scheduleReady(store: Store, opts: SchedulerOptions = {}): Schedu
     activeByHarness.set(harness, (activeByHarness.get(harness) ?? 0) + 1);
     scheduled.push({
       taskId: c.id,
-      contract: c.preferred_harness === harness ? c : { ...c, preferred_harness: harness },
+      contract: resolveContractResources(
+        c.preferred_harness === harness ? c : { ...c, preferred_harness: harness },
+        (c.needs ?? []).length > 0 ? store.getTask(c.id)?.assigned_resources : undefined,
+      ),
       harness,
       workerId,
       branch,

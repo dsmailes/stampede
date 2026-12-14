@@ -2,6 +2,10 @@ import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { validate, type TaskContract } from "./contract.js";
+import { assignTaskResources } from "../resources.js";
+
+/** States in which a task holds its lease and its assigned resources. */
+const RESOURCE_HOLDING_STATES = new Set<string>(["leased", "running", "reported"]);
 
 export const TASK_STATES = [
   "proposed",
@@ -51,6 +55,10 @@ export interface TaskRecord {
   verified_commit: string | null;
   integrated_commit?: string | null;
   integration_branch?: string | null;
+  /** Values assigned to the task's needs (plus plan scalars) while it is active; cleared when it leaves. */
+  assigned_resources?: Record<string, string>;
+  /** Resource lock names (resourceLockName(name, value)) held while the task is active. */
+  resource_locks?: string[];
 }
 
 export interface TaskEvent {
@@ -72,7 +80,7 @@ export interface HarnessHealthRecord {
   updated_at: number;
 }
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export interface LeaseInfo {
   workerId: string;
@@ -124,7 +132,11 @@ CREATE TABLE IF NOT EXISTS tasks (
   integration_branch TEXT,
   model TEXT,
   effort TEXT,
-  fallback_harnesses TEXT
+  fallback_harnesses TEXT,
+  needs TEXT,
+  resources TEXT,
+  assigned_resources TEXT,
+  resource_locks TEXT
 );
 CREATE TABLE IF NOT EXISTS task_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -160,6 +172,10 @@ const ADDED_COLUMNS = [
   "model TEXT",
   "effort TEXT",
   "fallback_harnesses TEXT",
+  "needs TEXT",
+  "resources TEXT",
+  "assigned_resources TEXT",
+  "resource_locks TEXT",
 ];
 
 export class Store {
@@ -234,19 +250,23 @@ export class Store {
             integration_branch TEXT,
             model TEXT,
             effort TEXT,
-            fallback_harnesses TEXT
+            fallback_harnesses TEXT,
+            needs TEXT,
+            resources TEXT,
+            assigned_resources TEXT,
+            resource_locks TEXT
           );
           INSERT INTO tasks_v2 (
             id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
             validation_commands,preferred_harness,required_skills,risk,state,
             worker_id,worktree_path,branch,lease_token,attempt,lease_expires_at,
-            workspace_id,report,verified_commit,integrated_commit,integration_branch,model,effort,fallback_harnesses
+            workspace_id,report,verified_commit,integrated_commit,integration_branch,model,effort,fallback_harnesses,needs,resources,assigned_resources,resource_locks
           )
           SELECT
             id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
             validation_commands,preferred_harness,required_skills,risk,state,
             worker_id,worktree_path,branch,lease_token,attempt,lease_expires_at,
-            workspace_id,report,verified_commit,integrated_commit,integration_branch,model,effort,fallback_harnesses
+            workspace_id,report,verified_commit,integrated_commit,integration_branch,model,effort,fallback_harnesses,needs,resources,assigned_resources,resource_locks
           FROM tasks;
           DROP TABLE tasks;
           ALTER TABLE tasks_v2 RENAME TO tasks;
@@ -441,8 +461,8 @@ export class Store {
       this.db
         .prepare(
           `INSERT INTO tasks (id,title,objective,depends_on,write_scope,read_scope,acceptance_criteria,
-           validation_commands,preferred_harness,required_skills,risk,state,model,effort,fallback_harnesses)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+           validation_commands,preferred_harness,required_skills,risk,state,model,effort,fallback_harnesses,needs,resources)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
           c.id, c.title, c.objective, JSON.stringify(c.depends_on), JSON.stringify(c.write_scope),
@@ -450,6 +470,8 @@ export class Store {
           JSON.stringify(c.validation_commands), c.preferred_harness, JSON.stringify(c.required_skills),
           c.risk, state, c.model ?? null, c.effort ?? null,
           c.fallback_harnesses === undefined ? null : JSON.stringify(c.fallback_harnesses),
+          c.needs === undefined ? null : JSON.stringify(c.needs),
+          c.resources === undefined ? null : JSON.stringify(c.resources),
         );
       this.logEvent(c.id, null, state, "inserted");
     });
@@ -473,9 +495,11 @@ export class Store {
       const cur = this.getTask(id);
       if (!cur) throw new Error(`unknown task '${id}'`);
       if (!canTransition(cur.state, to)) throw new Error(`illegal transition ${cur.state} -> ${to} for '${id}'`);
-      const clear = to === "ready"
+      let clear = to === "ready"
         ? ", worker_id = NULL, worktree_path = NULL, branch = NULL, workspace_id = NULL, lease_token = NULL, lease_expires_at = NULL"
         : "";
+      // Leaving the active states (finished, failed, fenced, cancelled, requeued) releases resources.
+      if (!RESOURCE_HOLDING_STATES.has(to)) clear += ", assigned_resources = NULL, resource_locks = NULL";
       const r = this.db
         .prepare(`UPDATE tasks SET state = ?${clear} WHERE id = ? AND state = ?`)
         .run(to, id, cur.state);
@@ -486,10 +510,40 @@ export class Store {
 
   /** Atomic exclusive claim: ready -> leased. Returns true iff this call won. */
   claimLease(id: string, lease: LeaseInfo): boolean {
+    return this.claimLeaseWithResources(id, lease).won;
+  }
+
+  /**
+   * Atomic exclusive claim: ready -> leased. For a task with needs, a free value is assigned to each
+   * need inside the same transaction (holds are the resource_locks of active tasks). If any need has
+   * no free value, nothing is reserved, the task stays 'ready', and `waitingFor` says why.
+   */
+  claimLeaseWithResources(id: string, lease: LeaseInfo): { won: boolean; waitingFor?: string } {
     return this.inTx(() => {
+      const rec = this.getTask(id);
+      if (!rec) return { won: false };
+      const needs = rec.contract.needs ?? [];
+      let assigned: Record<string, string> | null = null;
+      let locks: string[] | null = null;
+      if (needs.length > 0) {
+        const held = new Set<string>();
+        for (const r of this.listTasks()) {
+          if (r.contract.id !== id && RESOURCE_HOLDING_STATES.has(r.state)) for (const k of r.resource_locks ?? []) held.add(k);
+        }
+        const a = assignTaskResources(needs, rec.contract.resources ?? {}, held);
+        if (!a.ok) return { won: false, waitingFor: a.waitingFor };
+        assigned = a.resources;
+        locks = a.locks;
+      }
       const won = this.claimLeaseRaw(id, lease);
-      if (won) this.logEvent(id, "ready", "leased", `worker=${lease.workerId}`);
-      return won;
+      if (!won) return { won: false };
+      if (assigned && locks) {
+        this.db
+          .prepare("UPDATE tasks SET assigned_resources = ?, resource_locks = ? WHERE id = ?")
+          .run(JSON.stringify(assigned), JSON.stringify(locks), id);
+      }
+      this.logEvent(id, "ready", "leased", `worker=${lease.workerId}${locks ? ` resources=${locks.join(",")}` : ""}`);
+      return { won: true };
     });
   }
 
@@ -545,6 +599,16 @@ function toRecord(row: Record<string, unknown>): TaskRecord {
   if (row.effort !== undefined && row.effort !== null) rec.contract.effort = row.effort as TaskContract["effort"];
   if (row.fallback_harnesses !== undefined && row.fallback_harnesses !== null) {
     rec.contract.fallback_harnesses = JSON.parse(row.fallback_harnesses as string) as string[];
+  }
+  if (row.needs !== undefined && row.needs !== null) rec.contract.needs = JSON.parse(row.needs as string) as string[];
+  if (row.resources !== undefined && row.resources !== null) {
+    rec.contract.resources = JSON.parse(row.resources as string) as Record<string, string>;
+  }
+  if (row.assigned_resources !== undefined && row.assigned_resources !== null) {
+    rec.assigned_resources = JSON.parse(row.assigned_resources as string) as Record<string, string>;
+  }
+  if (row.resource_locks !== undefined && row.resource_locks !== null) {
+    rec.resource_locks = JSON.parse(row.resource_locks as string) as string[];
   }
   return rec;
 }
