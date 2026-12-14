@@ -19,6 +19,8 @@ import {
   buildLeaderPrompt,
   buildWorkerPrompt,
   normalizePlanResources,
+  parseResourceRange,
+  assignTaskResources,
   resourceLockName,
   substituteResources,
   resourceConflicts,
@@ -784,6 +786,60 @@ test("resources: a plan without resources is unchanged", () => {
   assert.equal("resources" in validatePlan(resPlan({ resources: {} })).plan, false);
 });
 
+test("needs: only arrays of unique plan resource names are accepted", () => {
+  const plan = (needs) => validatePlan(resPlan({ resources: { port: "3001", device: UDID } }, { needs }));
+  assert.deepEqual(plan(["port", "device"]).plan.tasks[0].needs, ["port", "device"]);
+  assert.deepEqual(plan([]).plan.tasks[0].needs, []);
+  for (const [needs, error] of [
+    [null, /must be an array/],
+    ["port", /must be an array/],
+    [[42], /only strings/],
+    [["port", "port"], /repeats resource "port"/],
+    [["other"], /unknown resource "other"/],
+    [["toString"], /unknown resource "toString"/],
+  ]) {
+    const out = plan(needs);
+    assert.equal(out.ok, false);
+    assert.match(out.error, /tasks\[0\]\.needs/);
+    assert.match(out.error, error);
+  }
+  assert.match(validatePlan(resPlan({}, { needs: ["port"] })).error, /unknown resource "port"/);
+});
+
+test("resource ranges parse inclusive integers and enforce the 64-value bound", () => {
+  assert.deepEqual(parseResourceRange("3001-3003"), ["3001", "3002", "3003"]);
+  assert.deepEqual(parseResourceRange("-2-1"), ["-2", "-1", "0", "1"]);
+  assert.deepEqual(parseResourceRange("9007199254740992-9007199254740993"), ["9007199254740992", "9007199254740993"]);
+  assert.equal(parseResourceRange("1-64").length, 64);
+  assert.deepEqual(parseResourceRange("5-5"), ["5"]);
+  for (const scalar of [UDID, "emulator-5554", "3001"]) assert.equal(parseResourceRange(scalar), null);
+  assert.match(validatePlan(resPlan({ resources: { port: "5-4" } })).error, /resources\.port.*start.*end/);
+  assert.match(validatePlan(resPlan({ resources: { port: "1-65" } })).error, /resources\.port.*at most 64/);
+});
+
+test("range placeholders require needs in both title and request", () => {
+  const resources = { port: "3001-3002" };
+  for (const field of ["title", "request"]) {
+    const out = validatePlan(resPlan({ resources }, { [field]: "Use {{resource:port}}" }));
+    assert.equal(out.ok, false);
+    assert.match(out.error, new RegExp(`tasks\\[0\\]\\.${field}.*range resource "port".*needs`));
+  }
+  const out = validatePlan(resPlan({ resources }, { needs: ["port"], request: "Use {{resource:port}}" }));
+  assert.equal(out.ok, true, out.error);
+  assert.equal(out.plan.tasks[0].request, "Use {{resource:port}}");
+});
+
+test("resource assignment selects available values for all needs and omits unrequested ranges", () => {
+  const resources = { port: "3001-3003", device: UDID, spare: "4001-4002" };
+  const held = new Set([resourceLockName("port", "3001"), resourceLockName("port", "3003")]);
+  assert.deepEqual(assignTaskResources(["port", "device"], resources, held), { resources: { port: "3002", device: UDID } });
+  held.add(resourceLockName("device", UDID));
+  assert.deepEqual(assignTaskResources(["port", "device"], resources, held), { waitingFor: `device=${UDID}` });
+  assert.equal(held.has(resourceLockName("port", "3002")), false);
+  held.add(resourceLockName("port", "3002"));
+  assert.deepEqual(assignTaskResources(["port"], resources, held), { waitingFor: "port=3001-3003" });
+});
+
 test("resourceLockName sanitises and keeps simulator-<UDID>", () => {
   assert.equal(resourceLockName("simulator", UDID), `simulator-${UDID}`);
   assert.equal(resourceLockName("port", "3001"), "port-3001");
@@ -831,6 +887,7 @@ test("resourceConflicts warns about live runs in other spaces holding the same l
 test("Leader prompt asks for plan resources and never a merely free one", () => {
   const prompt = buildLeaderPrompt("claude", ["codex"], marker, "");
   const step2 = prompt.split("\n").find((l) => l.startsWith("2. "));
+  assert.match(step2, /Optional: .*"needs" \(array of unique plan resource names/);
   assert.ok(step2.includes(`If the repository documents exclusive resources (simulators, emulators, devices, ports, test databases), list the ones this plan uses in a plan-level "resources" object and refer to them in requests as {{resource:NAME}}; never choose one just because it is free or running.`));
 });
 
