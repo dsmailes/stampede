@@ -11,6 +11,10 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 - Optional task `needs` field (array of plan-level resource names) so tasks needing the same concrete resource value wait and run one after the other; unknown names are rejected during plan validation. See [docs/resources.md](docs/resources.md).
 - Integer range values in plan `resources` (such as `"3001-3009"`, inclusive, at most 64 values) that assign each task listing the range in `needs` its own value for `{{resource:NAME}}` placeholders.
 
+### Changed
+
+- Any resource value shaped like `A-B` (integers separated by a hyphen) is now treated as a range and validated (start no greater than end, at most 64 values), so values like `2024-01` or `1-100` are rejected even if no task needs them and plans that used them as plain strings must change them.
+
 ## [0.4.0] - 2026-11-27
 
 ### Added

@@ -109,6 +109,11 @@ A resource value can be an inclusive integer range such as `"3001-3009"` (at mos
 - Any task that uses a range placeholder (`{{resource:NAME}}`) must list `NAME` in its `needs`
   array; otherwise plan validation fails.
 
+Note: any resource value shaped like `A-B` (integers separated by a hyphen) is treated as a range
+and must be valid (start no greater than end, at most 64 values). Values such as `2024-01` or
+`1-100` are therefore rejected when the plan is checked, even if no task needs them, so plans that
+used such values as plain strings must change them.
+
 ### Example
 
 ```json
