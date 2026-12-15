@@ -84,7 +84,7 @@ import {
 } from "./lib/runs.js";
 import { resolveLeaderFolder, focusedCwdIn, repoForFolder } from "./lib/leader-folder.js";
 import { detectUsageLimit, createLimitBook, pickFallback } from "./lib/limits.js";
-import { detectGitAccessDenied, gitAccessNotice } from "./lib/git-access.js";
+import { detectGitAccessDenied, gitAccessNotice, GIT_ACCESS_FIX_STEPS } from "./lib/git-access.js";
 import {
   workerRoundOutcome,
   parseTerminalFacts,
@@ -3015,6 +3015,23 @@ export default class StampedeMod extends View {
     });
   }
 
+  /** Unfinished tasks the dashboard would offer Relaunch for right now (same status rule as each task card). */
+  relaunchableTasks(r) {
+    if (!r || !isLivePhase(r.phase)) return [];
+    return (r.tasks ?? []).filter((task) => {
+      if (task.finished || task.merged || this.switching.has(`${r.id}:${task.id}`)) return false;
+      const st = task.launchError ? "blocked" : (this.findWorkerLiveStatus(r, task)?.status ?? "unknown");
+      return this.canRelaunch(st, task, r);
+    });
+  }
+
+  /** Relaunch every relaunchable task, e.g. after restarting the core to replace a broken terminal holder. */
+  relaunchAll(runId, cx) {
+    const r = getRun(store, runId);
+    for (const task of this.relaunchableTasks(r)) this.relaunchTask(runId, task.id, cx);
+    cx.notify();
+  }
+
   /** The dashboard offers Relaunch for a failed/blocked task or one whose terminal is gone, never a working one. */
   canRelaunch(st, task, r = null) {
     if (st === "working" || task?.resourceQueue || task?.resourceStarting) return false;
@@ -3488,8 +3505,9 @@ export default class StampedeMod extends View {
       )
       .when(isLivePhase(activeRun.phase) && Boolean(activeRun.leaderGitAccess), (el) =>
         el.child(notice("stampede-leader-git-access", red, "Leader: git lost file access (Operation not permitted)", [
-          `The Herdr terminal holder lost disk access; not the agent's sandbox. Run git via: hc exec git -C ${activeRun.repo ?? "<repo>"} <command>`,
-          "Lasting fix: recreate the terminals once running agents finish.",
+          `The Herdr terminal holder lost disk access; not the agent's sandbox. For now: hc exec git -C ${activeRun.repo ?? "<repo>"} <command>`,
+          "A new tab will not help. To fix it:",
+          ...GIT_ACCESS_FIX_STEPS.map((s, i) => `${i + 1}. ${s}`),
         ])),
       )
       .when(isLivePhase(activeRun.phase) && !leaderTerm, (el) =>
@@ -3553,7 +3571,31 @@ export default class StampedeMod extends View {
                       ? `${activeRun.tasks.length} parallel worker tabs running in ${activeRun.repoName} (disjoint write_scope)`
                       : `${activeRun.tasks.length} parallel worker spaces running in isolated Git worktrees`,
                   ),
-              ),
+              )
+              .when(this.relaunchableTasks(activeRun).length > 1, (el) => {
+                const count = this.relaunchableTasks(activeRun).length;
+                return el.child(
+                  h_flex()
+                    .gap(8)
+                    .items_center()
+                    .child(
+                      div()
+                        .id("stampede-relaunch-all")
+                        .px(8)
+                        .py(3)
+                        .rounded(5)
+                        .bg(t.background)
+                        .text_size(11)
+                        .font_semibold()
+                        .text_color(t.foreground)
+                        .cursor_pointer()
+                        .hover((s) => s.bg(t.hover))
+                        .on_click((_e, cx) => this.relaunchAll(activeRun.id, cx))
+                        .child(`Relaunch all (${count})`),
+                    )
+                    .child(div().text_size(10.5).text_color(t.dim).child("Each relaunch reuses the task's worktree.")),
+                );
+              }),
           )
           .child(
             div()
@@ -3683,7 +3725,7 @@ export default class StampedeMod extends View {
                               .text_size(10.5)
                               .text_color(t.blocked)
                               .truncate()
-                              .child(`git lost file access${task.gitAccess?.path ? ` (${task.gitAccess.path})` : ""}: run git via hc exec; recreate terminals later`),
+                              .child(`git lost file access${task.gitAccess?.path ? ` (${task.gitAccess.path})` : ""}: use hc exec git for now; to fix, hc server stop + start, then Relaunch all`),
                           ),
                         )
                         .when(Boolean(task.relaunchCount) || Boolean(task.carriedFrom), (el) =>

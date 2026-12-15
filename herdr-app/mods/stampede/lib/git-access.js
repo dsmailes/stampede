@@ -59,6 +59,17 @@ export function detectGitAccessDenied(screenText) {
 }
 
 /**
+ * The lasting fix, as steps. Opening a new tab does not help: new terminals join
+ * the same holder, so the core must be stopped and started to get a fresh one.
+ */
+export const GIT_ACCESS_FIX_STEPS = [
+  "Wait until the agents are idle.",
+  "Run hc server stop, then hc server start (this ends every running terminal program).",
+  "Press Relaunch all on the Stampede dashboard (or Relaunch on each unfinished task); it reuses each task's worktree.",
+  "Start the Leader agent again in its Leader tab.",
+];
+
+/**
  * The notification for a detection.
  * @param {string} who e.g. "Task seeds (claude)" or "The Leader (codex)"
  * @param {string | null | undefined} folder the terminal's repository or worktree
@@ -73,7 +84,8 @@ export function gitAccessNotice(who, folder, info) {
     body:
       `${who}: ${what} (Operation not permitted). ` +
       `The Herdr terminal holder has lost disk access; this is not the agent's sandbox, and retrying will not help. ` +
-      `Git run through the core still works: ${via}. ` +
-      `Lasting fix: recreate the terminals once the running agents finish.`,
+      `For now, run git through the core: ${via}. ` +
+      `A new tab will not help. To fix it: ` +
+      GIT_ACCESS_FIX_STEPS.map((s, i) => `${i + 1}. ${s}`).join(" "),
   };
 }

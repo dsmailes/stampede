@@ -1,7 +1,7 @@
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 
-import { detectGitAccessDenied, gitAccessNotice } from "./git-access.js";
+import { detectGitAccessDenied, gitAccessNotice, GIT_ACCESS_FIX_STEPS } from "./git-access.js";
 
 describe("detectGitAccessDenied", () => {
   test("Claude Code tool output with the ⎿ glyph", () => {
@@ -71,7 +71,12 @@ describe("gitAccessNotice", () => {
     assert.match(n.body, /^Task seeds \(claude\): git was refused access to \.git\/config/);
     assert.match(n.body, /not the agent's sandbox/);
     assert.match(n.body, /hc exec git -C \/Volumes\/512SSD\/wt\/seeds <command>/);
-    assert.match(n.body, /recreate the terminals/);
+    assert.match(n.body, /A new tab will not help/);
+    assert.match(n.body, /1\. Wait until the agents are idle\./);
+    assert.match(n.body, /2\. Run hc server stop, then hc server start/);
+    assert.match(n.body, /3\. Press Relaunch all on the Stampede dashboard/);
+    assert.match(n.body, /4\. Start the Leader agent again/);
+    assert.equal(GIT_ACCESS_FIX_STEPS.length, 4);
   });
 
   test("works without a path or folder", () => {
