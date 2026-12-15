@@ -84,6 +84,7 @@ import {
 } from "./lib/runs.js";
 import { resolveLeaderFolder, focusedCwdIn, repoForFolder } from "./lib/leader-folder.js";
 import { detectUsageLimit, createLimitBook, pickFallback } from "./lib/limits.js";
+import { detectGitAccessDenied, gitAccessNotice } from "./lib/git-access.js";
 import {
   workerRoundOutcome,
   parseTerminalFacts,
@@ -2244,6 +2245,10 @@ export default class StampedeMod extends View {
       if (task.finished || task.merged || this.switching.has(key)) continue;
       const live = this.findWorkerLiveStatus(activeRun, task);
       const st = live?.status;
+      if (st === "working" && task.gitAccess) {
+        // The agent is working again: drop the banner; a new failure is detected on its next stop.
+        this.updateTask(activeRun.id, task.id, (x) => ({ ...x, gitAccess: null }));
+      }
       if (st === "working" && task.limitHit) {
         // The agent is working again: the limit episode is over.
         this.updateTask(activeRun.id, task.id, (x) => ({ ...x, limitHit: null }));
@@ -2257,17 +2262,22 @@ export default class StampedeMod extends View {
       const harness = task.preferred_harness;
       cx.spawn(async (cx) => {
         let info = null;
+        let gitInfo = null;
         try {
           const committed = st === "done" && (await this.taskHasCommits(activeRun, task));
           if (!committed) {
             const res = await hc(["read", "--lines", "40", terminal]);
-            if (res.code === 0) info = detectUsageLimit(harness, res.stdout ?? "", Date.now());
+            if (res.code === 0) {
+              info = detectUsageLimit(harness, res.stdout ?? "", Date.now());
+              gitInfo = detectGitAccessDenied(res.stdout ?? "");
+            }
           }
         } catch (e) {
           warn(`usage-limit read failed for ${task.id}:`, String(e));
         } finally {
           this.limitCache[key] = { pending: false, at: Date.now() };
         }
+        if (gitInfo) this.recordWorkerGitAccess(activeRun.id, task.id, terminal, gitInfo);
         if (info) this.recordWorkerLimit(activeRun.id, task.id, harness, info, cx);
         cx.notify();
       });
@@ -2592,7 +2602,7 @@ export default class StampedeMod extends View {
     if (!terminal) return;
     const leaderStatus = (typeof agents === "function" ? agents() : []).find((a) => a.address === terminal)?.status;
     if (leaderStatus === "working") {
-      if (r.leaderLimit) this.patchRun(r.id, (x) => ({ ...x, leaderLimit: null }));
+      if (r.leaderLimit || r.leaderGitAccess) this.patchRun(r.id, (x) => ({ ...x, leaderLimit: null, leaderGitAccess: null }));
       return;
     }
     const cache = this.limitCache[key];
@@ -2600,17 +2610,22 @@ export default class StampedeMod extends View {
     this.limitCache[key] = { pending: true, at: now };
     cx.spawn(async (cx) => {
       let info = null;
+      let gitInfo = null;
       let ok = false;
       try {
         const res = await hc(["read", "--lines", "40", terminal]);
         ok = res.code === 0;
-        if (ok) info = detectUsageLimit(r.leader, res.stdout ?? "", Date.now());
+        if (ok) {
+          info = detectUsageLimit(r.leader, res.stdout ?? "", Date.now());
+          gitInfo = detectGitAccessDenied(res.stdout ?? "");
+        }
       } catch (e) {
         warn(`usage-limit read of the Leader failed:`, String(e));
       } finally {
         this.limitCache[key] = { pending: false, at: Date.now() };
       }
       if (!ok) return;
+      this.recordLeaderGitAccess(r.id, terminal, gitInfo);
       const fresh = getRun(store, r.id);
       if (!fresh || !isLivePhase(fresh.phase)) return;
       if (!info) {
@@ -2651,6 +2666,44 @@ export default class StampedeMod extends View {
   /** Read-modify-write of one task in a run record. */
   updateTask(runId, taskId, fn) {
     return this.patchRun(runId, (r) => ({ ...r, tasks: (r.tasks ?? []).map((x) => (x.id === taskId ? fn(x) : x)) }));
+  }
+
+  /** Flags a worker whose git was refused file access; notifies once per task terminal. */
+  recordWorkerGitAccess(runId, taskId, terminal, info) {
+    const fresh = getRun(store, runId);
+    if (!fresh || !isLivePhase(fresh.phase)) return;
+    const task = (fresh.tasks ?? []).find((x) => x.id === taskId);
+    if (!task || task.finished || task.merged) return;
+    const first = task.gitAccessNotified !== terminal;
+    this.updateTask(runId, taskId, (x) => ({
+      ...x,
+      gitAccess: { line: info.line, path: info.path, terminal, at: Date.now() },
+      gitAccessNotified: terminal,
+    }));
+    if (first) {
+      const n = gitAccessNotice(`Task ${taskId} (${task.preferred_harness})`, this.failoverFolder(fresh, task), info);
+      notify({ title: n.title, body: n.body, level: "error" });
+    }
+  }
+
+  /** Sets or clears the Leader's git-access flag from its latest screen; notifies once per terminal. */
+  recordLeaderGitAccess(runId, terminal, info) {
+    const fresh = getRun(store, runId);
+    if (!fresh || !isLivePhase(fresh.phase)) return;
+    if (!info) {
+      if (fresh.leaderGitAccess) putRun(store, { ...fresh, leaderGitAccess: null });
+      return;
+    }
+    const first = fresh.leaderGitAccessNotified !== terminal;
+    putRun(store, {
+      ...fresh,
+      leaderGitAccess: { line: info.line, path: info.path, terminal, at: Date.now() },
+      leaderGitAccessNotified: terminal,
+    });
+    if (first) {
+      const n = gitAccessNotice(`The Leader (${fresh.leader})`, fresh.repo, info);
+      notify({ title: n.title, body: n.body, level: "error" });
+    }
   }
 
   /** Marks the harness in the run's book, flags the task, notifies once per (run, task, harness), maybe fails over. */
@@ -2926,7 +2979,7 @@ export default class StampedeMod extends View {
           task: prompt,
         });
         this.updateTask(runId, taskId, (x) => {
-          const { model: _m, effort: _e, modelSource: _s, failoverIssue: _f, ...rest } = x;
+          const { model: _m, effort: _e, modelSource: _s, failoverIssue: _f, gitAccess: _g, ...rest } = x;
           return {
             ...rest,
             preferred_harness: target,
@@ -3103,7 +3156,7 @@ export default class StampedeMod extends View {
           ? run("tab.new", { name: tabName, space: target.space ?? undefined, folder, argv, task: prompt })
           : run("space.new", { folder, machine: latestRun.machine, tab: tabName, argv, task: prompt });
         this.updateTask(runId, taskId, (x) => {
-          const { launchError: _l, relaunchIssue: _r, limitHit: _h, failoverIssue: _f, finished: _d, ...rest } = x;
+          const { launchError: _l, relaunchIssue: _r, limitHit: _h, failoverIssue: _f, finished: _d, gitAccess: _g, ...rest } = x;
           return {
             ...rest,
             tabName,
@@ -3433,6 +3486,12 @@ export default class StampedeMod extends View {
             .child(`Leader hit usage limit, ${resetText(activeRun.leaderLimit?.resetAt)}`),
         ),
       )
+      .when(isLivePhase(activeRun.phase) && Boolean(activeRun.leaderGitAccess), (el) =>
+        el.child(notice("stampede-leader-git-access", red, "Leader: git lost file access (Operation not permitted)", [
+          `The Herdr terminal holder lost disk access; not the agent's sandbox. Run git via: hc exec git -C ${activeRun.repo ?? "<repo>"} <command>`,
+          "Lasting fix: recreate the terminals once running agents finish.",
+        ])),
+      )
       .when(isLivePhase(activeRun.phase) && !leaderTerm, (el) =>
         el.child(notice("stampede-leader-missing", red, "Leader not found (ambiguous or closed)", [
           activeRun.leaderTerminal ? `Was ${activeRun.leaderTerminal}; it is no longer live.` : `No unique "${leaderName}" tab in space ${spaceName}.`,
@@ -3616,6 +3675,16 @@ export default class StampedeMod extends View {
                         )
                         .when(Boolean(task.relaunchIssue), (el) =>
                           el.child(div().text_size(10.5).text_color(t.blocked).truncate().child(task.relaunchIssue)),
+                        )
+                        .when(st !== "working" && Boolean(task.gitAccess), (el) =>
+                          el.child(
+                            div()
+                              .id(`task-git-access-${task.id}`)
+                              .text_size(10.5)
+                              .text_color(t.blocked)
+                              .truncate()
+                              .child(`git lost file access${task.gitAccess?.path ? ` (${task.gitAccess.path})` : ""}: run git via hc exec; recreate terminals later`),
+                          ),
                         )
                         .when(Boolean(task.relaunchCount) || Boolean(task.carriedFrom), (el) =>
                           el.child(div().text_size(10.5).text_color(t.dim).truncate().child([
