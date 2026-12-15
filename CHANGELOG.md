@@ -4,6 +4,13 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+### Added
+
+- The Herdr.app dashboard spots git's "Operation not permitted" error in Leader and worker terminals, which means the Herdr terminal holder has lost disk access, and explains it so agents stop treating it as their own sandbox. It posts one desktop notification per terminal, plus a Leader notice or a task-card line. Each gives the workaround (`hc exec git -C <folder> <command>`) and the steps to fix it: stop and start the core, relaunch the unfinished tasks, then start the Leader again in its tab.
+- A **Relaunch all** dashboard button, shown when two or more unfinished tasks can be relaunched. It relaunches each one in its existing worktree, as each task's own Relaunch button does.
+
 ## [0.5.0] - 2026-12-14
 
 ### Added
@@ -100,7 +107,8 @@ All notable changes to Stampede are documented here. This project follows [Keep 
 - Persist task contracts and leases in SQLite, with dependency scheduling, status reporting, crash recovery, and rate-limit cooldowns.
 - Support project initialization, harness discovery, and configurable integration validation commands.
 
-[Unreleased]: https://github.com/dsmailes/stampede/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/dsmailes/stampede/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/dsmailes/stampede/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/dsmailes/stampede/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/dsmailes/stampede/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/dsmailes/stampede/compare/v0.2.1...v0.3.0
